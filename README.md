@@ -203,6 +203,12 @@ Fri May 22 23:54:38 UTC 2026
 - tests: `tests/rootless.sh` & `tests/relay.sh`, run by GitHub Actions on each push (see [Tests](#tests))
 - new **`shocker-relay`** — lets a container start other containers, each checked against a policy, w/o `docker.sock` (see [shocker-relay](#shocker-relay-containers-that-start-containers-wo-dockersock))
 
+### Eighth pass
+- `run --mount type=image,source=IMG,destination=/opt/x` — mounts another (already pulled) image's
+  whole root, read-only (like podman).  Also `--mount type=bind,src=…,dst=…[,ro]` (same as `-v`)
+- `help` lists `--mem-limit=MiB` & `--cpu-share=N` (global flags: they go before `run`); & works
+  as a regular user w/o a writable `SHOCKER_ROOT`
+
 ### Things that still require the same host setup as bocker
 Only when run as root w/ `--net=bridge` (the default as root):
 - `bridge0` network bridge already configured (or gets created)
@@ -376,6 +382,8 @@ fetches a JWT from the `realm` URL using the supplied credentials.
 
 * Data Volume Containers
 * Port Forwarding
+* `rm` & `prune` don't check if a running container has an image `--mount type=image`'d --
+  deleting it pulls its files out from under that container
 
 ## License
 
