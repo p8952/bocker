@@ -27,7 +27,8 @@ done
 # but root (pull flattens ownership).  Container mounts live & die w/ this process.
 # Images default to /var/shocker-rootless, made once by root for the one user who runs shocker
 # (or set SHOCKER_ROOT; must not be on overlayfs or NFS).
-if [[ $(id -u) != 0 ]]; then
+# (only for real commands -- `help`, no args, or a typo just print the help screen, below)
+if [[ $(id -u) != 0 && "${1:-}" =~ ^(pull|init|rm|prune|images|ps|exec|logs|commit|run)$ ]]; then
   export SHOCKER_ROOTLESS=x
   export SHOCKER_ROOT="${SHOCKER_ROOT:-/var/shocker-rootless}"
   mkdir -p "$SHOCKER_ROOT" 2>/dev/null || true; [[ -w "$SHOCKER_ROOT" ]] || {
@@ -587,9 +588,45 @@ function shocker_ps() { #HELP List containers:\nSHOCKER ps
   done
 }
 
-function shocker_run() { #HELP Create a container:\nSHOCKER run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro]] [-e VAR=val] <image_id | directory> [command]
+function _img_id() { # <image[:tag] | img-id> -- echo its image id (img-XXXXX), if pulled
+  [[ "$1" == img-* ]] && { echo "$1"; return; }
+  local search="$1"; [[ "$search" != *:* ]] && search="$search:latest"
+  # look up img-XXXXX by img.source content.  (/dev/null: w/ nullglob & no images, grep -r would
+  # search the current dir)
+  grep -lx "$search" /dev/null "$shocker_root"/img-*/shocker/source 2>/dev/null \
+    | head -1 | sed 's|.*/\(img-[^/]*\)/.*|\1|' || true
+}
+
+function _mount_vol() { # <type=image|bind,source=…,destination=…[,readonly]> -- echo as a -v arg
+  local type='' src='' dst='' ro='' kv id
+  local -a kvs
+  IFS=, read -ra kvs <<< "$1"
+  for kv in "${kvs[@]}"; do
+    case "$kv" in
+      type=*) type="${kv#*=}" ;;
+      source=*|src=*) src="${kv#*=}" ;;
+      destination=*|dst=*|target=*) dst="${kv#*=}" ;;
+      readonly|ro|readonly=true|ro=true) ro=:ro ;;
+      *) echo "--mount $1: unsupported $kv" >&2; return 1 ;;
+    esac
+  done
+  [[ -n "$src" && "$dst" == /* ]] || { echo "--mount $1: need source & destination" >&2; return 1; }
+  case "$type" in
+    bind) echo "$src:$dst$ro" ;;
+    image)
+      # (like podman: another image's whole root, always read-only)
+      # WARNING: `rm` & `prune` don't check for this -- deleting the image pulls it out from under us
+      id=$(_img_id "$src")
+      [[ -n "$id" && -d "$shocker_root/$id" ]] \
+        || { echo "--mount $1: no image named '$src' (pull it first)" >&2; return 1; }
+      echo "$shocker_root/$id:$dst:ro" ;;
+    *) echo "--mount $1: type must be image or bind" >&2; return 1 ;;
+  esac
+}
+
+function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [-e VAR=val] <image_id | directory> [command]
   # Parse flags
-  local interactive=0 do_rm=0 net=bridge net_given=0
+  local interactive=0 do_rm=0 net=bridge net_given=0 vol
   local -a volumes=() env_vars=()
   while [[ "${1:-}" == -* ]]; do
     case "$1" in
@@ -597,6 +634,8 @@ function shocker_run() { #HELP Create a container:\nSHOCKER run [-it] [--rm] [--
       --rm) do_rm=1 ;;
       --net=*) net="${1#--net=}" net_given=1 ;;
       -v) volumes+=("$2"); shift ;;
+      --mount) vol=$(_mount_vol "$2") || exit 1; volumes+=("$vol"); shift ;;
+      --mount=*) vol=$(_mount_vol "${1#--mount=}") || exit 1; volumes+=("$vol") ;;
       -e) env_vars+=("$2"); shift ;;
       *) echo "Unknown flag: $1" && exit 1 ;;
     esac
@@ -617,12 +656,9 @@ function shocker_run() { #HELP Create a container:\nSHOCKER run [-it] [--rm] [--
     meta="$img/shocker"
   else
     btrfs_check
-    # Allow "alpine" or "alpine:latest" — look up img-XXXXX by img.source content
+    # Allow "alpine" or "alpine:latest"
     if [[ "$img" != img-* && "$img" != ps-* ]]; then
-      local search="$img"; [[ "$img" != *:* ]] && search="$img:latest"
-      # (/dev/null: w/ nullglob & no images, grep -r would search the current dir)
-      img=$(grep -lx "$search" /dev/null "$shocker_root"/img-*/shocker/source 2>/dev/null \
-            | head -1 | sed 's|.*/\(img-[^/]*\)/.*|\1|') || true
+      img=$(_img_id "$img")
       [[ -z "$img" ]] && echo "No image named '$1' exists" && exit 1
     fi
     [[ "$(shocker_check "$img")" == 1 ]] && echo "No image named '$img' exists" && exit 1

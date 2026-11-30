@@ -67,6 +67,13 @@ out=$($S run --rm --net=none -v "$T/vol" alpine ls "$T/vol" 2>&1)
 check "-v w/o dst: same path inside"           '[[ "$out" == f ]]'
 out=$($S run --rm --net=none -v "$T/nope:/x" alpine true 2>&1); rc=$?
 check "-v: a missing source is an error"       '[[ $rc != 0 ]]'
+out=$($S run --rm --net=none --mount type=image,source=alpine,destination=/opt/a alpine \
+  sh -c 'cat /opt/a/etc/alpine-release && touch /opt/a/x' 2>&1); rc=$?
+check "--mount type=image: read-only"           '[[ $rc != 0 && "$out" == [0-9]* && ! -e "$SHOCKER_ROOT/$(img_of alpine:latest)/x" ]]'
+out=$($S run --rm --net=none --mount=type=bind,src="$T/vol",dst=/v,ro alpine ls /v 2>&1)
+check "--mount type=bind"                       '[[ "$out" == f ]]'
+out=$($S run --rm --net=none --mount type=image,src=nope,dst=/x alpine true 2>&1); rc=$?
+check "--mount: a missing image is an error"    '[[ $rc != 0 && "$out" == *"no image named"* ]]'
 out=$($S run --rm --net=none -e FOO=bar alpine sh -c 'echo $FOO $PATH' 2>&1)
 check "-e, & the image's ENV"                  '[[ "$out" == "bar /usr/local/sbin:"* ]]'
 # the container's env must not be in unshare's args: anyone on the host can read those (ps)
