@@ -187,14 +187,23 @@ function _snapshot() { # <src> <dst> -- copy-on-write <dst> from <src>
   fi
 }
 
+OVL_VOLATILE=0  # (shocker_run sets it, for --rm containers)
 function _ps_mount() { # <container_id> -- ensure an overlay container's root is mounted
   # A container kept after its run (no --rm) loses its overlay mount when the mount namespace it
   # was made in ends: right away when rootless, else at reboot.  Its files all live in upper/.
   local ovl="$shocker_root/.overlay/$1"
   [[ $SHOCKER_FS == overlay && -f "$ovl/lower" ]] || return 0
   mountpoint -q "$shocker_root/$1" && return
-  mount -t overlay overlay -o "lowerdir=$(< "$ovl/lower"),upperdir=$ovl/upper,workdir=$ovl/work" \
-    "$shocker_root/$1"
+  local opts="lowerdir=$(< "$ovl/lower"),upperdir=$ovl/upper,workdir=$ovl/work"
+  # volatile (like podman w/ --rm): no syncs to upper/.  Else the last umount of the overlay syncs
+  # the *whole* host fs under it -- eg: minutes, for a just-made multi-GB file on the same disk
+  # (& the -v volumes, eg: /item, aren't in upper/ anyway).  After a crash, overlay won't mount a
+  # volatile upper/ again -- fine for --rm, whose upper/ is just removed.  (kernel 5.10+; else
+  # w/o it)
+  if [[ $OVL_VOLATILE -eq 1 ]]; then
+    mount -t overlay overlay -o "$opts,volatile" "$shocker_root/$1" 2>/dev/null && return
+  fi
+  mount -t overlay overlay -o "$opts" "$shocker_root/$1"
 }
 
 function _umount_under() { # <dir> -- lazily unmount every mount at or below <dir>, deepest first
@@ -770,7 +779,10 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
 
   local root="$shocker_root/$uuid"
 
+  # --rm: a throwaway overlay -- no syncs (@see _ps_mount)
+  [[ $do_rm -eq 1 ]] && OVL_VOLATILE=1
   _snapshot "$shocker_root/$img" "$root"
+  OVL_VOLATILE=0
   mkdir -p "$root/etc"
 
   # use host DNS resolving
