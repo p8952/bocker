@@ -16,7 +16,6 @@ Fork of bocker (github.com/p8952/bocker). updated & expanded for 2026.
     * [Seventh pass: overlayfs & rootless](#seventh-pass-overlayfs--rootless)
   * [Storage: btrfs or overlayfs](#storage-btrfs-or-overlayfs)
   * [Rootless](#rootless)
-  * [shocker-relay: containers that start containers, w/o docker.sock](#shocker-relay-containers-that-start-containers-wo-dockersock)
   * [btrfs /var/shocker setup](#btrfs-varshocker-setup)
   * [Debugging: --debug & --snitch](#debugging---debug----snitch)
   * [Tests](#tests)
@@ -200,8 +199,7 @@ Fri May 22 23:54:38 UTC 2026
 - `--debug` timestamps are now wall clock μs; new `--snitch` (see [Debugging](#debugging---debug----snitch))
 - `pull` saves the image's digest & skips the download when the registry's is unchanged (a `HEAD` request: cheap, & not counted against Docker Hub's pull limits)
 - new `prune` — deletes images replaced by newer pulls (`_none_` in `shocker images`), unless a container is built on one or a running process names it; & orphaned containers: `--rm` runs that died before cleaning up (eg: SIGKILL, reboot).  Each `--rm` run holds a lock (`.rm/<id>`) that all its processes inherit, so a container still running is never touched, & kept containers (no `--rm`) are left alone.  Eg: from cron
-- tests: `tests/rootless.sh` & `tests/relay.sh`, run by GitHub Actions on each push (see [Tests](#tests))
-- new **`shocker-relay`** — lets a container start other containers, each checked against a policy, w/o `docker.sock` (see [shocker-relay](#shocker-relay-containers-that-start-containers-wo-dockersock))
+- tests: `tests/rootless.sh`, run by GitHub Actions on each push (see [Tests](#tests))
 
 ### Eighth pass
 - `run --mount type=image,source=IMG,destination=/opt/x` — mounts another (already pulled) image's
@@ -255,51 +253,6 @@ Differences from running as root:
 Needs util-linux `unshare` & unprivileged user namespaces (overlay inside one: Linux 5.11+).  Some
 distros restrict those, eg: Ubuntu 24.04's `kernel.apparmor_restrict_unprivileged_userns`.
 
-## shocker-relay: containers that start containers, w/o docker.sock
-A common pattern: a job runs in one container, & starts tool containers as it goes (CI runners,
-pipelines, workers).  W/ docker, that means mounting `docker.sock` into the job -- which is root on
-the host for anything that can reach it.
-
-`shocker-relay` (in this repo) runs the first container w/ shocker, & gives it a fifo instead.  To
-start another container (a "hop"), a program inside writes that container's `docker run` args, as
-one JSON array line, & waits for the exit status:
-```sh
-# inside the first container
-echo '["--rm", "-v", "/srv/jobs/42:/data", "registry.example.com/team/tool", "process", "/data"]' \
-  > "$SHOCKER_RELAY_FIFO/ready.fifo"
-read -r _ rc < "$SHOCKER_RELAY_FIFO/resume.fifo"   # "resume <exit status>"; 125: refused
-```
-`shocker-relay` runs each hop *next to* the first container (not inside it), one at a time, & exits
-w/ the first container's exit status.
-
-Requests come from inside, so they're untrusted: **every container -- the first one too -- must pass
-a policy file.**  Rules allow, reject, drop (& log) or make read-only each image, `docker run` flag,
-volume & env var.  Rules are checked top-down: top match wins; no match means refused.  Volume rules match the real path
-(`..` & symlinks resolved), & `${VAR}` in a rule is that env var's value, eg: confine every hop to
-its own job's dir:
-```sh
-allow   image  ^registry\.example\.com/team/
-allow   flag   ^(--rm|--name|-e|-v|--volume)$
-drop    vol    ^(/var)?/run/docker\.sock$
-allow   vol    ^/srv/jobs/${JOB_ID}(/|$)
-# only the first container gets the ssh agent
-allow   vol    ^/tmp/ssh-[^/]+/agent\.[0-9]+$  first
-allow   env    .
-```
-```sh
-JOB_ID=42 shocker-relay --policy=my.policy --creds-host=registry.example.com -- \
-  -v /srv/jobs/42:/srv/jobs/42 registry.example.com/team/runner ./run-job.sh
-```
-See [`shocker-relay.policy.example`](shocker-relay.policy.example) for the rule syntax, & the top
-of [`shocker-relay`](shocker-relay) for its options: re-pulling stale images (`--max-age`), retrying failed
-pulls (`--pull-tries`), only
-sending registry creds to one host (`--creds-host`), a hook that adds flags to each hop
-(`--hop-hook`, eg: `--mount type=image`), logging to syslog & which `docker run` flags it
-implements.
-
-Run rootless, nothing in any of the containers can do more than the user running `shocker-relay`.
-(Think OpenSSH's privilege-separation monitor: the untrusted side can only *ask*.)
-
 ## btrfs /var/shocker setup
 ```sh
 # 1. Install btrfs tools if needed
@@ -331,10 +284,8 @@ Global flags go before the command, eg: `shocker --debug --snitch run --rm alpin
 Run as a regular user (rootless; each uses a temp image store & pulls alpine):
 ```sh
 tests/rootless.sh   # pull (& digest skip, concurrent pulls), run, -v/:ro/-e/--net, ps/logs/commit/rm, prune
-tests/relay.sh      # shocker-relay: a first container makes ~20 hop requests -- allowed,
-                    # refused (escapes, images, flags, env), dropped -- checked against a policy
 ```
-GitHub Actions runs both on each push ([`.github/workflows/test.yml`](.github/workflows/test.yml)).
+GitHub Actions runs it on each push ([`.github/workflows/test.yml`](.github/workflows/test.yml)).
 
 ## Building images
 

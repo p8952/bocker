@@ -29,7 +29,7 @@ or pass `--fs=btrfs`.
   died.  An unlocked `.rm/ps-*` is an orphan.  Kept containers (no `--rm`) never lock, so are
   never pruned.  (Orphans from before this have no lock file: `shocker rm` them by hand.)
 - **Replaced images (`_none_`)** are in use if a container's `.overlay/*/lower` names one, or any
-  running process's command line names its id (shocker-relay runs & mounts images by id).  Both
+  running process's command line names its id (eg: `shocker run … img-…`, or `-v …/img-…:/opt/x:ro`).  Both
   are read once per prune: on a busy host, per-image `pgrep`s add up.  A run starting after that
   can't pick an old image: names resolve to the current one.
 - **Half-done pulls** (an `img-*` w/o `shocker/source`, which a pull writes last): each pull holds

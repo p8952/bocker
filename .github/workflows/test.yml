@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: syntax
-        run: for f in shocker shocker-relay pull tests/*.sh; do bash -n "$f"; done
+        run: for f in shocker pull tests/*.sh; do bash -n "$f"; done
 
       # Ubuntu 24.04 blocks unprivileged user namespaces (rootless shocker's foundation) by default
       - name: allow unprivileged user namespaces
@@ -21,6 +21,3 @@ jobs:
 
       - name: shocker (rootless)
         run: tests/rootless.sh
-
-      - name: shocker-relay (rootless)
-        run: tests/relay.sh
