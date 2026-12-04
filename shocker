@@ -633,7 +633,7 @@ function _mount_vol() { # <type=image|bind,source=…,destination=…[,readonly]
   esac
 }
 
-function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [-e VAR=val] <image_id | directory> [command]
+function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [-e VAR=val] <image_id | directory> [command]
   # Parse flags
   local interactive=0 do_rm=0 net=bridge net_given=0 vol
   local -a volumes=() env_vars=()
@@ -869,7 +869,13 @@ _ns_script='
   mount -n -t proc proc "$_shk_r/proc" 2>/dev/null
   _shk_i=0; while [ "$_shk_i" -lt "$_shk_nvols" ]; do
     _shk_v=$1; shift; _shk_i=$((_shk_i+1))
-    _shk_ro=0; case "$_shk_v" in *:ro) _shk_ro=1; _shk_v="${_shk_v%:ro}" ;; esac
+    # (rbind: also the mounts under src -- like podman.  w/ ro: only the top one is made read-only)
+    _shk_ro=0 _shk_b=--bind
+    case "$_shk_v" in
+      *:rbind,ro|*:ro,rbind) _shk_ro=1 _shk_b=--rbind; _shk_v="${_shk_v%:*}" ;;
+      *:rbind) _shk_b=--rbind; _shk_v="${_shk_v%:rbind}" ;;
+      *:ro) _shk_ro=1; _shk_v="${_shk_v%:ro}" ;;
+    esac
     _shk_src="${_shk_v%%:*}" _shk_dst="${_shk_v#*:}"
     # resolve dst *inside* the container root (like docker), so an image symlink, eg: /t -> /var/..,
     # is followed within the image -- not out onto the host
@@ -879,7 +885,7 @@ _ns_script='
     [ -e "$_shk_src" ] || { echo "error: -v $_shk_v: no such file or directory: $_shk_src" >&2; exit 1; }
     if [ -d "$_shk_src" ]; then mkdir -p "$_shk_r$_shk_dst"
     else mkdir -p "$(dirname "$_shk_r$_shk_dst")" && touch "$_shk_r$_shk_dst"; fi
-    if ! mount --bind "$_shk_src" "$_shk_r$_shk_dst" 2>/dev/null; then
+    if ! mount $_shk_b "$_shk_src" "$_shk_r$_shk_dst" 2>/dev/null; then
       echo "warning: could not mount -v $_shk_v" >&2
     elif [ "$_shk_ro" = 1 ] && ! _shk_ro_remount "$_shk_src" "$_shk_r$_shk_dst"; then
       # never silently fall back to read-write

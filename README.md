@@ -133,7 +133,7 @@ Fri May 22 23:54:38 UTC 2026
 * `docker rm` / `docker rmi`
 * Networking
 * Quota Support / CGroups
-* Data Volumes (`-v src[:dst][:ro]`)
+* Data Volumes (`-v src[:dst][:ro|:rbind|:rbind,ro]`)
 
 † `shocker init` is a `docker import` equivalent — it promotes a local directory into a shocker image. For a proper build workflow, see [Building images](#building-images) below.
 
@@ -206,6 +206,11 @@ Fri May 22 23:54:38 UTC 2026
   whole root, read-only (like podman).  Also `--mount type=bind,src=…,dst=…[,ro]` (same as `-v`)
 - `help` lists `--mem-limit=MiB` & `--cpu-share=N` (global flags: they go before `run`); & works
   as a regular user w/o a writable `SHOCKER_ROOT`
+
+### Ninth pass
+- `run -v src:dst:rbind` — a recursive bind, like podman's: mounts under `src` come along too
+  (a plain `bind` skips them; in rootless, `bind` fails if `src` has any).
+  `:rbind,ro` makes only the top mount read-only: mounts under it stay as they were (eg: r/w)
 
 ### Things that still require the same host setup as bocker
 Only when run as root w/ `--net=bridge` (the default as root):

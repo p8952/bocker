@@ -67,6 +67,20 @@ out=$($S run --rm --net=none -v "$T/vol" alpine ls "$T/vol" 2>&1)
 check "-v w/o dst: same path inside"           '[[ "$out" == f ]]'
 out=$($S run --rm --net=none -v "$T/nope:/x" alpine true 2>&1); rc=$?
 check "-v: a missing source is an error"       '[[ $rc != 0 ]]'
+# a dir w/ a file mounted in it (like the nvidia libs in a worker): only :rbind brings that along.
+# (in our own user & mount namespace -- nested shocker, like shocker-in-shocker)
+mkdir "$T/rb"; echo under > "$T/rb/f"; echo over > "$T/over"
+function rbind_run() { # <-v suffix> <cmd…>
+  local sfx=$1; shift
+  unshare -rm sh -c 'mount --bind "$1/over" "$1/rb/f" && shift && exec "$@"' -- "$T" \
+    env SHOCKER_ROOTLESS=x $S run --rm --net=none -v "$T/rb:/v$sfx" alpine "$@" 2>&1
+}
+out=$(rbind_run '' cat /v/f)
+check "-v: a plain bind skips mounts under src" '[[ "$out" != over ]]'
+out=$(rbind_run :rbind cat /v/f)
+check "-v :rbind: mounts under src come along"  '[[ "$out" == over ]]'
+out=$(rbind_run :rbind,ro sh -c 'cat /v/f && touch /v/g'); rc=$?
+check "-v :rbind,ro: top mount read-only"       '[[ $rc != 0 && "$out" == over* && ! -e "$T/rb/g" ]]'
 out=$($S run --rm --net=none --mount type=image,source=alpine,destination=/opt/a alpine \
   sh -c 'cat /opt/a/etc/alpine-release && touch /opt/a/x' 2>&1); rc=$?
 check "--mount type=image: read-only"           '[[ $rc != 0 && "$out" == [0-9]* && ! -e "$SHOCKER_ROOT/$(img_of alpine:latest)/x" ]]'
