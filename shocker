@@ -27,13 +27,18 @@ done
 # but root (pull flattens ownership).  Container mounts live & die w/ this process.
 # Images default to /var/shocker-rootless, made once by root for the one user who runs shocker
 # (or set SHOCKER_ROOT; must not be on overlayfs or NFS).
+# A pull to a plain dir (SHOCKER_DEST, eg: the `pull` script) uses no image store -- & if user
+# namespaces are off, just unpacks as us (files we can't make, eg: device nodes, are skipped).
 # (only for real commands -- `help`, no args, or a typo just print the help screen, below)
-if [[ $(id -u) != 0 && "${1:-}" =~ ^(pull|init|rm|prune|images|ps|exec|logs|commit|run)$ ]]; then
+if [[ $(id -u) != 0 && "${1:-}" =~ ^(pull|init|rm|prune|images|ps|exec|logs|commit|run)$ ]] \
+  && { [[ -z "${SHOCKER_DEST:-}" ]] || unshare --map-root-user true 2>/dev/null; }; then
   export SHOCKER_ROOTLESS=x
-  export SHOCKER_ROOT="${SHOCKER_ROOT:-/var/shocker-rootless}"
-  mkdir -p "$SHOCKER_ROOT" 2>/dev/null || true; [[ -w "$SHOCKER_ROOT" ]] || {
-    echo "rootless: can't write $SHOCKER_ROOT -- as root: install -d -o $(id -un) -m700 $SHOCKER_ROOT" \
-      "(or set SHOCKER_ROOT)" >&2; exit 1; }
+  if [[ -z "${SHOCKER_DEST:-}" ]]; then
+    export SHOCKER_ROOT="${SHOCKER_ROOT:-/var/shocker-rootless}"
+    mkdir -p "$SHOCKER_ROOT" 2>/dev/null || true; [[ -w "$SHOCKER_ROOT" ]] || {
+      echo "rootless: can't write $SHOCKER_ROOT -- as root: install -d -o $(id -un) -m700 $SHOCKER_ROOT" \
+        "(or set SHOCKER_ROOT)" >&2; exit 1; }
+  fi
   # Memory limit w/o root: run in a systemd user scope, a cgroup our user's systemd manager owns
   # (needs a user manager -- an ssh login session, or `loginctl enable-linger $USER`).
   # OOMPolicy=continue: like docker --memory, the kernel kills the biggest process (eg: ffmpeg),
@@ -49,8 +54,11 @@ if [[ $(id -u) != 0 && "${1:-}" =~ ^(pull|init|rm|prune|images|ps|exec|logs|comm
       echo "rootless: no systemd user manager -- memory limit ${SHOCKER_MEM_LIMIT}M NOT enforced" >&2
     fi
   fi
+  # re-run ourselves: our file -- or, run as `bash -c "$(curl …)"` (eg: the `pull` script), there's
+  # no file ($0 is just a name), so the same source again
+  self=("$0"); [[ -n "${BASH_EXECUTION_STRING:-}" ]] && self=(bash -c "$BASH_EXECUTION_STRING" "$0")
   exec ${scope[@]+"${scope[@]}"} unshare --map-root-user --mount --propagation private -- \
-    "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+    "${self[@]}" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
 fi
 ROOTLESS=0; [[ -n "${SHOCKER_ROOTLESS:-}" ]] && ROOTLESS=1
 
@@ -459,8 +467,9 @@ function shocker_pull() { #HELP Pull an image from Docker Hub (v2 API):\nSHOCKER
   # rootless: only uid 0 is mapped, so files can't be chown'd to other users -- flatten to root
   # (-o: don't restore owners; GNU tar & busybox both).  Nor can it mknod: skip whatever's under
   # /dev (some old base images ship device nodes there) -- runs mount the host's /dev over it.
+  # (same for a plain user: a SHOCKER_DEST pull w/o user namespaces)
   local -a tar_opts=()
-  if [[ $ROOTLESS -eq 1 ]]; then
+  if [[ $ROOTLESS -eq 1 || $(id -u) != 0 ]]; then
     tar_opts=(-o)
     # GNU tar's excludes match after any '/' unless --anchored (busybox's are always anchored)
     [[ "$(tar --version 2>/dev/null)" == *GNU* ]] && tar_opts+=(--anchored)
