@@ -285,6 +285,15 @@ its volumes go in a tmpfs (RAM) instead, up to 1024 MiB.  `--upper-tmpfs=MiB` se
 nosuid,nodev,mode=1777`, then your mount opts, eg: `--tmpfs /tmp:size=1g,exec`.  Mounted before
 the `-v` volumes, so a volume can go inside one.
 
+**`pivot_root`, not `chroot`** (rootless or not).  A container's root becomes the root of its own
+mount namespace, & the host fs is detached from that namespace: gone, not just out of sight.  (A
+process that's root inside a `chroot` can climb back out of it, to the host fs.)  Like runc,
+crun & podman.  After the pivot, the host's binaries can't run (their libraries are host paths),
+so the image's own `umount` detaches the host fs -- & the run fails if it can't.  No `umount` in
+the image (eg: distroless), no `pivot_root` on the host, or a run w/o its own mount namespace (eg:
+iSH)?  Then `chroot`, as before.  `--no-pivot` (like runc's & docker's) always uses `chroot`.
+`shocker exec` enters via the container's pid 1, so it works either way.
+
 ## btrfs /var/shocker setup
 ```sh
 # 1. Install btrfs tools if needed

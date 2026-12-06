@@ -159,6 +159,26 @@ out=$($S run --rm --net=none --tmpfs '/x:size=1m;id' alpine true 2>&1); rc=$?
 check "--tmpfs: bad opts are an error"         '[[ $rc != 0 && "$out" == *"want /dst"* ]]'
 
 
+# ---- pivot_root (not chroot): the container's root is its mount namespace's root ----
+# (seen from outside: its /proc/PID/root is "/" -- a chroot-ed one's is its dir in the store)
+function root_of() { # [shocker opts…] -- a running container's root, as its /proc/PID/root says
+  $S "$@" run --rm --net=none alpine sleep 4 > "$T/pv" 2>&1 &
+  sleep 2
+  readlink "/proc/$(pgrep -nx sleep)/root"
+  wait
+}
+out=$(root_of)
+check "pivot_root: its root is the namespace's" '[[ "$out" == / ]] && ! grep -q warning "$T/pv"'
+out=$(root_of --no-pivot)
+check "--no-pivot: chroot-ed"                  '[[ "$out" == */ps-* ]]'
+out=$($S run --rm --net=none alpine ls -a / 2>&1)
+check "pivot_root: no old root left in /"      '[[ "$out" == *etc* && "$out" != *shk-oldroot* ]]'
+# a plain dir: not a mount (pivot_root needs one) -- so it's bound onto itself
+cp -a "$SHOCKER_ROOT/$IMG" "$T/plain"
+out=$($S run "$T/plain" sh -c 'cat /etc/alpine-release; ls -a /' 2>&1)
+check "plain dir: runs (pivot_root)"           '[[ "$out" == [0-9]* && "$out" != *warning* && ! -e "$T/plain/.shk-oldroot" ]]'
+
+
 # ---- --upper-tmpfs: --rm runs' writes outside volumes, in RAM ----
 out=$($S --upper-tmpfs=8 run --rm --net=none alpine sh -c \
   'dd if=/dev/zero of=/small bs=1M count=2 2>/dev/null && echo ok; dd if=/dev/zero of=/big bs=1M count=16 2>/dev/null || echo full' 2>&1)

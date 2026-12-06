@@ -711,7 +711,7 @@ function _mount_vol() { # <type=image|bind,source=…,destination=…[,readonly]
   esac
 }
 
-function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] [--upper-tmpfs=MiB] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [--tmpfs dst[:opts]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] <image_id | directory> [command]
+function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] [--upper-tmpfs=MiB] [--no-pivot] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [--tmpfs dst[:opts]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] <image_id | directory> [command]
   [[ "${SHOCKER_UPPER_TMPFS:-0}" =~ ^[0-9]+$ ]] || { echo "--upper-tmpfs=$SHOCKER_UPPER_TMPFS: want MiB"; exit 1; }
   # --uidmap/--gidmap: already applied, when we re-exec'd rootless -- never silently ignored
   _userns_maps "$@"
@@ -800,7 +800,8 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
     ( "${ns[@]}" true && exit 0; exit 1 ) 2>/dev/null || ns=()
     local rc=0
     local -a NS_SH; _ns_sh
-    ( _ns_env "$img" "${#volumes[@]}" "$workdir" ''
+    # (pivot_root: only in our own mount namespace -- never in the host one)
+    ( _ns_env "$img" "${#volumes[@]}" "$workdir" '' "${ns[*]:+x}"
       exec ${ns[@]+"${ns[@]}"} /bin/sh "${NS_SH[@]}" ${volumes[@]+"${volumes[@]}"} "${cmd_args[@]}"
     ) || rc=$?
     # no mount namespace => our /dev, /proc & -v mounts landed on the host; undo them all
@@ -916,7 +917,7 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
   return $rc
 }
 # Runs inside the new mount namespace (if any).  args: [vol…] <cmd…>
-# env (@see _ns_env): _shk_nsroot _shk_nvols _shk_workdir _shk_nslo, the --tmpfs mounts as _shk_nt
+# env (@see _ns_env): _shk_nsroot _shk_nvols _shk_workdir _shk_nslo _shk_pivot, --tmpfs as _shk_nt
 # & _shk_t_1…_shk_t_N, & the container's env as _shk_ne & _shk_e_1…_shk_e_N.  (All our names start
 # _shk_: never a container's env var.)
 _ns_script='
@@ -954,6 +955,9 @@ _ns_script='
     mount -o "remount,bind,ro${_shk_f:+,$_shk_f}" "$1" "$2"
   }
   _shk_r=$_shk_nsroot
+  # pivot_root (below) needs the new root to be a mount (eg: a plain dir or btrfs one is not):
+  # bind it onto itself, before any mounts in it
+  if [ -n "${_shk_pivot:-}" ]; then mount --bind "$_shk_r" "$_shk_r" 2>/dev/null || _shk_pivot=; fi
   # (rootless --net=none: our fresh netns has loopback down)
   [ -n "${_shk_nslo:-}" ] && ip link set dev lo up
   # (rootless cannot mount devtmpfs.  --rbind: in a user namespace a plain --bind of /dev fails,
@@ -1003,6 +1007,32 @@ _ns_script='
     eval "set -- \"\$_shk_e_$_shk_i\" \"\$@\""  # (eval of a var *name* only)
     _shk_i=$((_shk_i-1))
   done
+  # pivot_root, not chroot (when in our own mount namespace): the container root becomes the root
+  # of this namespace, & the host fs is detached -- gone, not just out of sight.  (root inside a
+  # chroot can climb back out of it.)  After the pivot our own (host) binaries are out of reach --
+  # their libraries are host paths -- so the umount in the image detaches the host fs.  No umount
+  # in the image (eg: distroless), or no pivot_root here?  chroot, as before.
+  _shk_pr= _shk_um=
+  for _shk_p in $(command -v pivot_root) /usr/sbin/pivot_root /sbin/pivot_root; do
+    [ -x "$_shk_p" ] && { _shk_pr=$_shk_p; break; }
+  done
+  for _shk_p in /usr/bin/umount /bin/umount /usr/sbin/umount /sbin/umount; do
+    # (-L: eg: busybox images link it to /bin/busybox -- which, from here, is a host path)
+    { [ -L "$_shk_r$_shk_p" ] || [ -x "$_shk_r$_shk_p" ]; } && { _shk_um=$_shk_p; break; }
+  done
+  if [ -n "${_shk_pivot:-}" ] && [ -n "$_shk_pr" ] && [ -n "$_shk_um" ]; then
+    mkdir -p "$_shk_r/.shk-oldroot"
+    if cd "$_shk_r" && "$_shk_pr" . .shk-oldroot 2>/dev/null; then
+      cd /
+      # (never run w/ the host fs still there)
+      "$_shk_um" -l /.shk-oldroot || { echo "error: could not detach the host fs" >&2; exit 1; }
+      rmdir /.shk-oldroot 2>/dev/null
+      exec /bin/sh -c "cd \"$_shk_workdir\" && exec \"\$@\"" -- env -i "$@"
+    fi
+    rmdir "$_shk_r/.shk-oldroot" 2>/dev/null
+    # (eg: shocker nested in an older one, that chroot-ed: our root is no mount, so no pivot_root)
+    echo "warning: pivot_root failed -- using chroot" >&2
+  fi
   exec chroot "$_shk_r" /bin/sh -c "cd \"$_shk_workdir\" && exec \"\$@\"" -- env -i "$@"
 '
 function _ns_sh() { # sets NS_SH: /bin/sh's args to run _ns_script
@@ -1032,7 +1062,7 @@ function _run_ns() { # <uuid> <root> <nvols> <workdir> [vol…] <cmd…>   (uses
   # --kill-child: if unshare gets killed, the container's pid 1 is killed too -- & w/ it,
   # everything in the container's pid namespace.  SIGKILL it: --fork blocks SIGINT & SIGTERM.
   # (a subshell, for _ns_env's exports -- _cg_exec execs, so it's unshare in ps, no extra bash)
-  ( _ns_env "$nsroot" "$nvols" "$workdir" "$nslo"
+  ( _ns_env "$nsroot" "$nvols" "$workdir" "$nslo" x
     _cg_exec "$uuid" \
       ${netns[@]+"${netns[@]}"} \
         "$UNSHARE" $ns_flags --propagation private ${KILL_CHILD[@]+"${KILL_CHILD[@]}"} \
@@ -1045,8 +1075,10 @@ function _run_ns() { # <uuid> <root> <nvols> <workdir> [vol…] <cmd…>   (uses
 # - not as args: anyone on the host can read a process's args (ps), but its env only its own
 #   user & root -- like docker
 # - not as themselves: eg: a LD_PRELOAD must never apply to the host's unshare, mount & chroot
-function _ns_env() { # <nsroot> <nvols> <workdir> <nslo>   (uses caller's CENV & TMPFS)
+function _ns_env() { # <nsroot> <nvols> <workdir> <nslo> <pivot>   (uses caller's CENV & TMPFS)
   local i=0 kv
+  # (--no-pivot: chroot, like before -- eg: to debug.  Like runc's & docker's --no-pivot.)
+  export _shk_pivot="$5"; [[ -n "${SHOCKER_NO_PIVOT:-}" ]] && _shk_pivot=''
   for kv in ${TMPFS[@]+"${TMPFS[@]}"}; do i=$((i+1)); export "_shk_t_$i=$kv"; done
   export _shk_nt=$i
   i=0
@@ -1062,7 +1094,11 @@ function shocker_exec() { #HELP Execute a command in a running container:\nSHOCK
     | awk -v u="$1" '$0 ~ "unshare.*"u {print $1}' \
     | head -1)"
   [[ -z "$cid" ]] && echo "Container '$1' exists but is not running" && exit 1
-  nsenter -t "$cid" -m -u -i -n -p chroot "$shocker_root/$1" "${@:2}"
+  # its pid 1 (unshare's child): in all its namespaces, & w/ its root -- the container's, whether
+  # pivot_root-ed or chroot-ed
+  local pid1; pid1="$(pgrep -P "$cid" | head -1)"
+  [[ -z "$pid1" ]] && echo "Container '$1' exists but is not running" && exit 1
+  nsenter -t "$pid1" -m -u -i -n -p -r -w "${@:2}"
 }
 
 function shocker_logs() { #HELP View logs from a container:\nSHOCKER logs <container_id>
