@@ -142,6 +142,35 @@ else
 fi
 
 
+# ---- --tmpfs ----
+# (stat -f, not /proc/mounts or df: /proc may not mount, eg: shocker nested in a podman container)
+out=$($S run --rm --net=none --tmpfs /scratch alpine stat -f -c %T /scratch 2>&1)
+check "--tmpfs: a tmpfs at dst"                '[[ "$out" == tmpfs ]]'
+out=$($S run --rm --net=none --tmpfs /scratch:size=2m alpine sh -c 'echo $(( $(stat -f -c "%b * %S" /scratch) ))' 2>&1)
+check "--tmpfs :size= applies"                 '[[ "$out" == 2097152 ]]'
+# (copied as "true": busybox runs the applet it's named as)
+out=$($S run --rm --net=none --tmpfs /scratch alpine sh -c 'cp /bin/busybox /scratch/true && /scratch/true' 2>&1); rc=$?
+check "--tmpfs: noexec by default (like docker)" '[[ $rc != 0 && "$out" == *"ermission denied"* ]]'
+out=$($S run --rm --net=none --tmpfs=/scratch:exec alpine sh -c 'cp /bin/busybox /scratch/true && /scratch/true' 2>&1); rc=$?
+check "--tmpfs :exec overrides"                '[[ $rc == 0 ]]'
+out=$($S run --rm --net=none --tmpfs /tmp -v "$T/vol:/tmp/v" alpine ls /tmp/v 2>&1)
+check "--tmpfs: a -v volume inside one"        '[[ "$out" == f ]]'
+out=$($S run --rm --net=none --tmpfs '/x:size=1m;id' alpine true 2>&1); rc=$?
+check "--tmpfs: bad opts are an error"         '[[ $rc != 0 && "$out" == *"want /dst"* ]]'
+
+
+# ---- --upper-tmpfs: --rm runs' writes outside volumes, in RAM ----
+out=$($S --upper-tmpfs=8 run --rm --net=none alpine sh -c \
+  'dd if=/dev/zero of=/small bs=1M count=2 2>/dev/null && echo ok; dd if=/dev/zero of=/big bs=1M count=16 2>/dev/null || echo full' 2>&1)
+want=$'ok\nfull'
+check "--upper-tmpfs=MiB: writes capped at MiB" '[[ "$out" == "$want" ]]'
+check "--upper-tmpfs: no container left"       '[[ $(containers) == 0 && $(locks) == 0 ]]'
+out=$($S --upper-tmpfs=0 run --rm --net=none alpine sh -c 'dd if=/dev/zero of=/big bs=1M count=16 2>/dev/null && echo ok' 2>&1)
+check "--upper-tmpfs=0: on disk, uncapped"     '[[ "$out" == ok ]]'
+out=$($S --upper-tmpfs=x run --rm --net=none alpine true 2>&1); rc=$?
+check "--upper-tmpfs: bad size is an error"    '[[ $rc != 0 && "$out" == *"want MiB"* ]]'
+
+
 # ---- kept containers: ps, logs, commit, rm ----
 out=$($S run --net=none alpine sh -c 'echo made > /made; echo logged' 2>&1)
 PS=$(new_ps)

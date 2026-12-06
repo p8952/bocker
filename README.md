@@ -234,7 +234,8 @@ inside a docker container) or NFS.
 
 ## Rootless
 Run shocker as a regular user & it re-execs itself inside a new user + mount namespace
-(`unshare --map-root-user`): root inside, you outside.  No sudo, no daemon, no setuid helpers.
+(`unshare --map-root-user`): root inside, you outside.  No sudo, no daemon, no setuid helpers
+(unless `--uidmap`/`--gidmap`, below).
 ```sh
 # once, as root: the rootless image store, for the one user who'll run shocker
 install -d -o myuser -m700 /var/shocker-rootless
@@ -255,8 +256,34 @@ Differences from running as root:
 - **btrfs:** untested rootless (deleting a subvolume as non-root needs the
   `user_subvol_rm_allowed` mount option); overlay is the tested route
 
-Needs util-linux `unshare` & unprivileged user namespaces (overlay inside one: Linux 5.11+).  Some
-distros restrict those, eg: Ubuntu 24.04's `kernel.apparmor_restrict_unprivileged_userns`.
+Needs util-linux `unshare` & unprivileged user namespaces (overlay inside one: Linux 5.11+, or
+Ubuntu's kernels, eg: focal's 5.4).  Some distros restrict those, eg: Ubuntu 24.04's
+`kernel.apparmor_restrict_unprivileged_userns`.  `SHOCKER_UNSHARE=/path/to/unshare` picks which
+`unshare` (eg: a newer one than the distro's).
+
+**More ids: `--uidmap` / `--gidmap`.**  Like podman's `run --uidmap container_id:host_id:count`
+(repeatable) -- but `host_id` is the real host id, not an offset into your `/etc/subuid` range.
+Maps those ids into the user namespace too, not just root => you.  eg: to also let a container
+`chgrp` to host groups 33 & 1033:
+```sh
+SHOCKER_UNSHARE=/opt/util-linux-2.41/unshare shocker run --rm \
+  --uidmap 0:5000:1 --uidmap 33:33:1 --uidmap 1033:1033:1 \
+  --gidmap 0:5000:1 --gidmap 33:33:1 --gidmap 1033:1033:1  myimage …
+```
+Needs util-linux `unshare` 2.40+ & `newuidmap`/`newgidmap` (`uidmap` package), & each host id
+must be yours or in your `/etc/subuid` (`/etc/subgid`) range.  Container id 0 must be mapped.
+Only one of the two given?  The other gets the same map (like podman).
+**Careful what range you grant:** one that includes host id 0 (eg: `myuser:0:65536`) lets that
+user map host root into a namespace it controls -- effectively root on the host.
+
+**Container writes:** `--rm` runs' overlays are `volatile` (Linux 5.10+), so their teardown
+doesn't sync the host disk.  No `volatile` (eg: focal's 5.4)?  Then a `--rm` run's writes outside
+its volumes go in a tmpfs (RAM) instead, up to 1024 MiB.  `--upper-tmpfs=MiB` sets that size --
+& uses a tmpfs even w/ `volatile`.  `--upper-tmpfs=0`: on disk, always.
+
+**`--tmpfs /dst[:opts]`** (rootless or not): a fresh tmpfs at `/dst`, like docker's: `rw,noexec,
+nosuid,nodev,mode=1777`, then your mount opts, eg: `--tmpfs /tmp:size=1g,exec`.  Mounted before
+the `-v` volumes, so a volume can go inside one.
 
 ## btrfs /var/shocker setup
 ```sh

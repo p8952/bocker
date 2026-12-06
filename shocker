@@ -49,7 +49,7 @@ function _userns_maps() { # <run's args…> -- sets UIDMAP, GIDMAP & USERNS_MAP 
       --gidmap) GIDMAP+=("${2:-}"); shift ;;
       --uidmap=*) UIDMAP+=("${1#*=}") ;;
       --gidmap=*) GIDMAP+=("${1#*=}") ;;
-      -v|-e|--mount) shift ;;  # (flags w/ a separate value)
+      -v|-e|--mount|--tmpfs) shift ;;  # (flags w/ a separate value)
     esac
     shift
   done
@@ -260,10 +260,20 @@ function _ps_mount() { # <container_id> -- ensure an overlay container's root is
   # volatile (like podman w/ --rm): no syncs to upper/.  Else the last umount of the overlay syncs
   # the *whole* host fs under it -- eg: minutes, for a just-made multi-GB file on the same disk
   # (& the -v volumes, eg: /item, aren't in upper/ anyway).  After a crash, overlay won't mount a
-  # volatile upper/ again -- fine for --rm, whose upper/ is just removed.  (kernel 5.10+; else
-  # w/o it)
+  # volatile upper/ again -- fine for --rm, whose upper/ is just removed.  (kernel 5.10+)
+  # No volatile?  Then (--rm only) upper/ & work/ go on a tmpfs, whose sync is a no-op: the
+  # container's writes outside its volumes are in RAM, up to SHOCKER_UPPER_TMPFS MiB.
+  # --upper-tmpfs=MiB: always so (even w/ volatile) & that size.  --upper-tmpfs=0: never.
   if [[ $OVL_VOLATILE -eq 1 ]]; then
-    mount -t overlay overlay -o "$opts,volatile" "$shocker_root/$1" 2>/dev/null && return
+    local mib="${SHOCKER_UPPER_TMPFS:-}"
+    [[ -z "$mib" ]] && mount -t overlay overlay -o "$opts,volatile" "$shocker_root/$1" 2>/dev/null \
+      && return
+    if [[ "${mib:-1024}" != 0 ]]; then
+      mkdir -p "$ovl/mem"
+      mount -t tmpfs -o "size=${mib:-1024}m,mode=755" tmpfs "$ovl/mem"
+      mkdir "$ovl/mem/upper" "$ovl/mem/work"
+      opts="lowerdir=$(< "$ovl/lower"),upperdir=$ovl/mem/upper,workdir=$ovl/mem/work"
+    fi
   fi
   mount -t overlay overlay -o "$opts" "$shocker_root/$1"
 }
@@ -280,6 +290,8 @@ function _subvol_delete() { # <dir>
   if [[ $SHOCKER_FS == btrfs ]]; then
     btrfs subvolume delete "$1" > /dev/null
   else
+    # (& its upper's tmpfs, if any -- after the overlay on it)
+    [[ -d "$shocker_root/.overlay/$(basename "$1")" ]] && _umount_under "$shocker_root/.overlay/$(basename "$1")"
     rm -rf --one-file-system "$1" "$shocker_root/.overlay/$(basename "$1")"
   fi
 }
@@ -699,7 +711,8 @@ function _mount_vol() { # <type=image|bind,source=…,destination=…[,readonly]
   esac
 }
 
-function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] <image_id | directory> [command]
+function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] [--upper-tmpfs=MiB] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [--tmpfs dst[:opts]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] <image_id | directory> [command]
+  [[ "${SHOCKER_UPPER_TMPFS:-0}" =~ ^[0-9]+$ ]] || { echo "--upper-tmpfs=$SHOCKER_UPPER_TMPFS: want MiB"; exit 1; }
   # --uidmap/--gidmap: already applied, when we re-exec'd rootless -- never silently ignored
   _userns_maps "$@"
   [[ "$USERNS_MAP" == / || "$USERNS_MAP" == "${SHOCKER_USERNS_MAP:-}" ]] || { echo "--uidmap/--gidmap:" \
@@ -707,8 +720,15 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
   # Parse flags
   local interactive=0 do_rm=0 net=bridge net_given=0 vol
   local -a volumes=() env_vars=()
+  TMPFS=()  # (for _ns_env)
   while [[ "${1:-}" == -* ]]; do
     case "$1" in
+      --tmpfs|--tmpfs=*)
+        if [[ "$1" == --tmpfs ]]; then vol="${2:-}"; shift; else vol="${1#*=}"; fi
+        # dst: absolute.  opts: mount -o's, eg: size=64m,exec
+        [[ "$vol" =~ ^/[^:]*(:[A-Za-z0-9=,._-]+)?$ ]] \
+          || { echo "--tmpfs $vol: want /dst[:opts], eg: /tmp:size=64m,exec"; exit 1; }
+        TMPFS+=("$vol") ;;
       --uidmap|--gidmap) shift ;;
       --uidmap=*|--gidmap=*) ;;
       -i|-t|-it|-ti) interactive=1 ;;
@@ -886,6 +906,7 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
   # (c = whiteout, ie: deleted from the image.  $uuid.cmd, $uuid.log & etc/resolv.conf are shocker's.)
   if [[ -n "${SHOCKER_SNITCH:-}" && $SHOCKER_FS == overlay ]]; then
     local upper="$shocker_root/.overlay/$uuid/upper"
+    [[ -d "$shocker_root/.overlay/$uuid/mem/upper" ]] && upper="$shocker_root/.overlay/$uuid/mem/upper"
     echo "snitch: $uuid wrote $(du -sh "$upper" | cut -f1) outside its volumes (biggest first):" >&2
     (cd "$upper" && find . -mindepth 1 ! -type d -printf '%s\t%y %p\n' | sort -rn | head -50) >&2
   fi
@@ -895,8 +916,9 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
   return $rc
 }
 # Runs inside the new mount namespace (if any).  args: [vol…] <cmd…>
-# env (@see _ns_env): _shk_nsroot _shk_nvols _shk_workdir _shk_nslo, & the container's env as
-# _shk_ne & _shk_e_1…_shk_e_N.  (All our names start _shk_: never a container's env var.)
+# env (@see _ns_env): _shk_nsroot _shk_nvols _shk_workdir _shk_nslo, the --tmpfs mounts as _shk_nt
+# & _shk_t_1…_shk_t_N, & the container's env as _shk_ne & _shk_e_1…_shk_e_N.  (All our names start
+# _shk_: never a container's env var.)
 _ns_script='
   # <root> <path>: echo <path> w/ symlinks resolved as if <root> were /  (".." stops at <root>)
   _shk_in_root() {
@@ -939,6 +961,17 @@ _ns_script='
   mount -t devtmpfs devtmpfs "$_shk_r/dev" 2>/dev/null || mount --rbind /dev "$_shk_r/dev" 2>/dev/null \
     || echo "warning: no /dev in container (eg: no /dev/null)" >&2
   mount -n -t proc proc "$_shk_r/proc" 2>/dev/null
+  # --tmpfs <dst>[:opts] -- before the -v volumes, so a volume can go in one (eg: a socket in /tmp).
+  # The defaults docker uses, then the given opts (the last of a kind wins, eg: exec over noexec)
+  _shk_i=0; while [ "$_shk_i" -lt "${_shk_nt:-0}" ]; do
+    _shk_i=$((_shk_i+1)); eval "_shk_v=\$_shk_t_$_shk_i"  # (eval of a var *name* only)
+    _shk_o=; case $_shk_v in *:*) _shk_o=",${_shk_v#*:}" ;; esac
+    _shk_dst=$(_shk_in_root "$_shk_r" "${_shk_v%%:*}") \
+      || { echo "error: --tmpfs $_shk_v: symlink loop" >&2; exit 1; }
+    mkdir -p "$_shk_r$_shk_dst"
+    mount -t tmpfs -o "rw,noexec,nosuid,nodev,mode=1777$_shk_o" tmpfs "$_shk_r$_shk_dst" \
+      || { echo "error: could not mount --tmpfs $_shk_v" >&2; exit 1; }
+  done
   _shk_i=0; while [ "$_shk_i" -lt "$_shk_nvols" ]; do
     _shk_v=$1; shift; _shk_i=$((_shk_i+1))
     # (rbind: also the mounts under src -- like podman.  w/ ro: only the top one is made read-only)
@@ -1012,8 +1045,11 @@ function _run_ns() { # <uuid> <root> <nvols> <workdir> [vol…] <cmd…>   (uses
 # - not as args: anyone on the host can read a process's args (ps), but its env only its own
 #   user & root -- like docker
 # - not as themselves: eg: a LD_PRELOAD must never apply to the host's unshare, mount & chroot
-function _ns_env() { # <nsroot> <nvols> <workdir> <nslo>   (uses caller's CENV)
+function _ns_env() { # <nsroot> <nvols> <workdir> <nslo>   (uses caller's CENV & TMPFS)
   local i=0 kv
+  for kv in ${TMPFS[@]+"${TMPFS[@]}"}; do i=$((i+1)); export "_shk_t_$i=$kv"; done
+  export _shk_nt=$i
+  i=0
   for kv in ${CENV[@]+"${CENV[@]}"}; do i=$((i+1)); export "_shk_e_$i=$kv"; done
   export _shk_ne=$i _shk_nsroot="$1" _shk_nvols="$2" _shk_workdir="$3" _shk_nslo="$4"
 }
