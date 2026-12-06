@@ -30,9 +30,63 @@ done
 # A pull to a plain dir (SHOCKER_DEST, eg: the `pull` script) uses no image store -- & if user
 # namespaces are off, just unpacks as us (files we can't make, eg: device nodes, are skipped).
 # (only for real commands -- `help`, no args, or a typo just print the help screen, below)
+
+# The util-linux unshare to use: SHOCKER_UNSHARE=/path/to/unshare, eg: a newer one than the
+# distro's (--uidmap/--gidmap need 2.40+; ubuntu focal has 2.34)
+UNSHARE="${SHOCKER_UNSHARE:-unshare}"
+
+# run --uidmap / --gidmap  container_id:host_id:count  (repeatable) -- like podman, except host_id
+# is the real host id (podman rootless: an offset into your /etc/subuid range).  Only for rootless
+# runs: they map the user namespace we re-exec in (below), instead of just root => us.  So they're
+# read from run's flags here, before the re-exec.  Only one given?  The other is the same (podman).
+# Each host id must be ours or in our /etc/subuid (/etc/subgid) range: newuidmap (newgidmap) checks.
+# Container id 0 must be mapped: shocker itself runs as root inside.
+function _userns_maps() { # <run's args…> -- sets UIDMAP, GIDMAP & USERNS_MAP (all of them, as given)
+  UIDMAP=() GIDMAP=()
+  while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+      --uidmap) UIDMAP+=("${2:-}"); shift ;;
+      --gidmap) GIDMAP+=("${2:-}"); shift ;;
+      --uidmap=*) UIDMAP+=("${1#*=}") ;;
+      --gidmap=*) GIDMAP+=("${1#*=}") ;;
+      -v|-e|--mount) shift ;;  # (flags w/ a separate value)
+    esac
+    shift
+  done
+  USERNS_MAP="${UIDMAP[*]-}/${GIDMAP[*]-}"
+}
+function _userns_map_args() { # sets MAP_ARGS: $UNSHARE's args for UIDMAP & GIDMAP.  Exits if bad.
+  local m v
+  [[ ${#UIDMAP[@]} -gt 0 ]] || UIDMAP=("${GIDMAP[@]}")
+  [[ ${#GIDMAP[@]} -gt 0 ]] || GIDMAP=("${UIDMAP[@]}")
+  for m in "${UIDMAP[@]}" "${GIDMAP[@]}"; do
+    [[ "$m" =~ ^[0-9]+:[0-9]+:[1-9][0-9]*$ ]] \
+      || { echo "--uidmap/--gidmap $m: want container_id:host_id:count" >&2; exit 1; }
+  done
+  for m in UIDMAP GIDMAP; do
+    v="$m[@]"
+    printf '%s\n' "${!v}" | grep -q '^0:' \
+      || { echo "--${m,,}: must map container id 0 (shocker runs as root inside)" >&2; exit 1; }
+  done
+  # (2.40+: several ranges, & inner:outer:count -- 2.38 & 2.39 took outer,inner,count)
+  v=$("$UNSHARE" --version 2>/dev/null | grep util-linux | grep -oE '[0-9]+\.[0-9]+' | head -1) || true
+  [[ -n "$v" ]] && (( ${v%.*} > 2 || ${v#*.} >= 40 )) || { echo "--uidmap/--gidmap: need util-linux" \
+    "unshare 2.40+ (have: $UNSHARE ${v:-?}) -- set SHOCKER_UNSHARE to one" >&2; exit 1; }
+  MAP_ARGS=(--user)
+  for m in "${UIDMAP[@]}"; do MAP_ARGS+=(--map-users="$m");  done
+  for m in "${GIDMAP[@]}"; do MAP_ARGS+=(--map-groups="$m"); done
+}
+
 if [[ $(id -u) != 0 && "${1:-}" =~ ^(pull|init|rm|prune|images|ps|exec|logs|commit|run)$ ]] \
-  && { [[ -z "${SHOCKER_DEST:-}" ]] || unshare --map-root-user true 2>/dev/null; }; then
+  && { [[ -z "${SHOCKER_DEST:-}" ]] || "$UNSHARE" --map-root-user true 2>/dev/null; }; then
   export SHOCKER_ROOTLESS=x
+  MAP_ARGS=(--map-root-user)
+  if [[ "$1" == run ]]; then
+    _userns_maps "${@:2}"
+    # (& tells shocker_run, after the re-exec, these are already applied)
+    export SHOCKER_USERNS_MAP="$USERNS_MAP"
+    [[ "$USERNS_MAP" == / ]] || _userns_map_args
+  fi
   if [[ -z "${SHOCKER_DEST:-}" ]]; then
     export SHOCKER_ROOT="${SHOCKER_ROOT:-/var/shocker-rootless}"
     mkdir -p "$SHOCKER_ROOT" 2>/dev/null || true; [[ -w "$SHOCKER_ROOT" ]] || {
@@ -57,7 +111,7 @@ if [[ $(id -u) != 0 && "${1:-}" =~ ^(pull|init|rm|prune|images|ps|exec|logs|comm
   # re-run ourselves: our file -- or, run as `bash -c "$(curl …)"` (eg: the `pull` script), there's
   # no file ($0 is just a name), so the same source again
   self=("$0"); [[ -n "${BASH_EXECUTION_STRING:-}" ]] && self=(bash -c "$BASH_EXECUTION_STRING" "$0")
-  exec ${scope[@]+"${scope[@]}"} unshare --map-root-user --mount --propagation private -- \
+  exec ${scope[@]+"${scope[@]}"} "$UNSHARE" "${MAP_ARGS[@]}" --mount --propagation private -- \
     "${self[@]}" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
 fi
 ROOTLESS=0; [[ -n "${SHOCKER_ROOTLESS:-}" ]] && ROOTLESS=1
@@ -73,7 +127,7 @@ fi
 
 # util-linux unshare --kill-child: killing a container's unshare kills its whole pid namespace
 # (busybox unshare lacks it)
-KILL_CHILD=(); unshare --help 2>&1 | grep -q -- --kill-child && KILL_CHILD=(--kill-child)
+KILL_CHILD=(); "$UNSHARE" --help 2>&1 | grep -q -- --kill-child && KILL_CHILD=(--kill-child)
 
 # Detect cgroup version (0 = unavailable, e.g. nested container without /sys mounted)
 CGROUP_VERSION=0
@@ -301,7 +355,8 @@ function shocker_pull() { #HELP Pull an image from Docker Hub (v2 API):\nSHOCKER
   # SHOCKER_REGISTRY=host:port  — pull-through mirror or private registry.
   # SHOCKER_REGISTRY_USER / SHOCKER_REGISTRY_PASS — credentials when the registry
   #   issues a Bearer auth challenge (e.g. registry.example.com via git.example.com JWT).
-  # HTTP is assumed for non-443 ports; Docker Hub is used when SHOCKER_REGISTRY is unset.
+  # HTTP is assumed for non-443 ports (or say: https://host:port); Docker Hub is used when
+  # SHOCKER_REGISTRY is unset.
   local name tag
   if [[ "$1" == *:* ]]; then
     name="${1%%:*}" tag="${1##*:}"
@@ -362,11 +417,13 @@ function shocker_pull() { #HELP Pull an image from Docker Hub (v2 API):\nSHOCKER
   _reauth() { (( SECONDS - auth_at < 60 )) || _auth; }
 
   if [[ -n "${SHOCKER_REGISTRY:-}" ]]; then
-    # Mirror or private registry: HTTP for non-443 ports, HTTPS otherwise
+    # Mirror or private registry: HTTP for non-443 ports, HTTPS otherwise -- unless it says which,
+    # eg: https://nexus.example.org:48080
     local scheme='https'
     local port="${SHOCKER_REGISTRY##*:}"
     [[ "$SHOCKER_REGISTRY" == *:* && "$port" != "443" ]] && scheme='http'
     registry="${scheme}://${SHOCKER_REGISTRY}/v2"
+    [[ "$SHOCKER_REGISTRY" =~ ^https?:// ]] && registry="${SHOCKER_REGISTRY%/}/v2"
     # Probe for auth challenge (registry.example.com, self-hosted gitlabs might use Bearer JWT auth)
     local www_auth
     www_auth="$(curl -sI "$registry/$name/manifests/$tag" 2>/dev/null \
@@ -642,12 +699,18 @@ function _mount_vol() { # <type=image|bind,source=…,destination=…[,readonly]
   esac
 }
 
-function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [-e VAR=val] <image_id | directory> [command]
+function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] <image_id | directory> [command]
+  # --uidmap/--gidmap: already applied, when we re-exec'd rootless -- never silently ignored
+  _userns_maps "$@"
+  [[ "$USERNS_MAP" == / || "$USERNS_MAP" == "${SHOCKER_USERNS_MAP:-}" ]] || { echo "--uidmap/--gidmap:" \
+    "only for rootless runs, by a regular user (not root, nor nested w/ SHOCKER_ROOTLESS set)"; exit 1; }
   # Parse flags
   local interactive=0 do_rm=0 net=bridge net_given=0 vol
   local -a volumes=() env_vars=()
   while [[ "${1:-}" == -* ]]; do
     case "$1" in
+      --uidmap|--gidmap) shift ;;
+      --uidmap=*|--gidmap=*) ;;
       -i|-t|-it|-ti) interactive=1 ;;
       --rm) do_rm=1 ;;
       --net=*) net="${1#--net=}" net_given=1 ;;
@@ -712,7 +775,7 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
     # Runs in place (changes persist; --rm ignored) w/ host networking.  Uses unshare if it works.
     mkdir -p "$img/etc" && cp /etc/resolv.conf "$img/etc/resolv.conf"
     # private: our /dev, /proc & -v mounts must never propagate back to the host
-    local -a ns=(unshare -fmuip --propagation private)
+    local -a ns=("$UNSHARE" -fmuip --propagation private)
     # subshell keeps bash's "Bad system call" notice quiet (iSH has no unshare syscall)
     ( "${ns[@]}" true && exit 0; exit 1 ) 2>/dev/null || ns=()
     local rc=0
@@ -939,7 +1002,7 @@ function _run_ns() { # <uuid> <root> <nvols> <workdir> [vol…] <cmd…>   (uses
   ( _ns_env "$nsroot" "$nvols" "$workdir" "$nslo"
     _cg_exec "$uuid" \
       ${netns[@]+"${netns[@]}"} \
-        unshare $ns_flags --propagation private ${KILL_CHILD[@]+"${KILL_CHILD[@]}"} \
+        "$UNSHARE" $ns_flags --propagation private ${KILL_CHILD[@]+"${KILL_CHILD[@]}"} \
           /bin/sh "${NS_SH[@]}" "$@" )
 }
 

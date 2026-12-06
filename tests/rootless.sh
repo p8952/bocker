@@ -103,6 +103,45 @@ out=$($S run --rm --net=none alpine sh -c 'echo x > /dev/null && echo ok' 2>&1)
 check "/dev: /dev/null works"                  '[[ "$out" == ok ]]'
 
 
+# ---- --uidmap / --gidmap ----
+out=$($S run --rm --net=none --uidmap=1:$(id -u):1 alpine true 2>&1); rc=$?
+check "--uidmap: must map container id 0"      '[[ $rc != 0 && "$out" == *"must map container id 0"* ]]'
+out=$($S run --rm --net=none --uidmap 0:x:1 alpine true 2>&1); rc=$?
+check "--uidmap: a bad map is an error"        '[[ $rc != 0 && "$out" == *"want container_id:host_id:count"* ]]'
+out=$(SHOCKER_UNSHARE=/bin/false $S run --rm --net=none --uidmap=0:$(id -u):1 alpine true 2>&1); rc=$?
+check "--uidmap: needs unshare 2.40+"          '[[ $rc != 0 && "$out" == *"unshare 2.40+"* ]]'
+out=$(unshare -rm env SHOCKER_ROOTLESS=x $S run --rm --net=none --uidmap=0:0:1 alpine true 2>&1); rc=$?
+check "--uidmap: nested => refused, not ignored" '[[ $rc != 0 && "$out" == *"only for rootless runs"* ]]'
+# a real map: needs newuidmap & newgidmap, an /etc/subuid & /etc/subgid range for us, & unshare 2.40+
+# (the *last* id of our range: eg: `tasks:0:65536` starts at 0 -- host root -- never map that)
+SUBU=$(awk -F: -v u="$(id -un)" '$1 == u { print $2 + $3 - 1; exit }' /etc/subuid 2>/dev/null)
+SUBG=$(awk -F: -v u="$(id -un)" '$1 == u { print $2 + $3 - 1; exit }' /etc/subgid 2>/dev/null)
+[[ "$SUBU" == 0 || "$SUBG" == 0 ]] && SUBU='' SUBG=''
+v=$("${SHOCKER_UNSHARE:-unshare}" --version 2>/dev/null | grep util-linux | grep -oE '[0-9]+\.[0-9]+' | head -1)
+if [[ -n "$SUBU" && -n "$SUBG" && -n "$v" ]] && (( ${v%.*} > 2 || ${v#*.} >= 40 )) \
+    && command -v newuidmap > /dev/null && command -v newgidmap > /dev/null; then
+  MAPS=(--uidmap "0:$(id -u):1" --uidmap "1000:$SUBU:1" --gidmap "0:$(id -g):1" --gidmap "1000:$SUBG:1")
+  mkdir "$T/um"
+  out=$($S run --rm --net=none "${MAPS[@]}" -v "$T/um:/v" alpine \
+    sh -c 'wc -l < /proc/self/uid_map; id -u; touch /v/m && chown 1000:1000 /v/m' 2>&1)
+  want=$'2\n0'
+  check "--uidmap: every range mapped; root inside" '[[ "$out" == "$want" ]]'
+  check "--uidmap: chown to a mapped id => its host id" '[[ "$(stat -c %u:%g "$T/um/m")" == "$SUBU:$SUBG" ]]'
+  out=$($S run --rm --net=none "${MAPS[@]}" -v "$T/um:/v" alpine \
+    sh -c 'touch /v/n && chown 2000 /v/n' 2>&1); rc=$?
+  check "--uidmap: an unmapped id can't be used" '[[ $rc != 0 && "$(stat -c %u "$T/um/n")" == "$(id -u)" ]]'
+  # (the same numbers as gids: only works when ours & our ranges match, eg: tasks 5000:5000)
+  if [[ $(id -u) == $(id -g) && "$SUBU" == "$SUBG" ]]; then
+    out=$($S run --rm --net=none --uidmap "0:$(id -u):1" --uidmap "1000:$SUBU:1" alpine \
+      sh -c 'wc -l < /proc/self/gid_map' 2>&1)
+    check "--uidmap alone: gids mapped the same" '[[ "$out" == 2 ]]'
+  fi
+else
+  echo "SKIPPED : --uidmap mapping (needs newuidmap & newgidmap, /etc/subuid & /etc/subgid ranges" \
+    "for $(id -un), & util-linux unshare 2.40+ -- or SHOCKER_UNSHARE)"
+fi
+
+
 # ---- kept containers: ps, logs, commit, rm ----
 out=$($S run --net=none alpine sh -c 'echo made > /made; echo logged' 2>&1)
 PS=$(new_ps)

@@ -324,6 +324,9 @@ Use `SHOCKER_REGISTRY` to point at a pull-through mirror (e.g. Nexus) or a priva
 # pull-through mirror (anonymous)
 SHOCKER_REGISTRY=nexus.example.com:8080 shocker pull alpine
 
+# (a port other than 443 means http -- unless you say https)
+SHOCKER_REGISTRY=https://nexus.example.com:48080 shocker pull alpine
+
 # private registry with Bearer auth (e.g. registry.example.com)
 SHOCKER_REGISTRY=registry.example.com \
   SHOCKER_REGISTRY_USER=myuser \
