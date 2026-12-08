@@ -711,16 +711,32 @@ function _mount_vol() { # <type=image|bind,source=…,destination=…[,readonly]
   esac
 }
 
-function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] [--upper-tmpfs=MiB] [--no-pivot] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [--tmpfs dst[:opts]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] <image_id | directory> [command]
+# --cap-drop/--cap-add: turn docker-style capability names into setpriv's --bounding-set value.
+# (@see _ns_script for why the bounding set is the one that matters.)
+function _cap_arg() { # <drop-list> <add-list>  -- echoes eg: -all,+chown,+kill
+  # (docker spells them CAP_CHOWN, setpriv chown -- take either, give setpriv its own)
+  local out='' sign list c
+  for sign in - +; do
+    [[ $sign == - ]] && list=$1 || list=$2
+    for c in ${list//,/ }; do
+      c=${c,,}; c=${c#cap_}
+      [[ "$c" =~ ^[a-z_]+$ ]] || { echo "--cap-drop/--cap-add $c: not a capability name" >&2; return 1; }
+      out+="${out:+,}${sign}$c"
+    done
+  done
+  echo "$out"
+}
+
+function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] [--upper-tmpfs=MiB] [--no-pivot] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [--tmpfs dst[:opts]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] [--cap-drop=LIST] [--cap-add=LIST] <image_id | directory> [command]
   [[ "${SHOCKER_UPPER_TMPFS:-0}" =~ ^[0-9]+$ ]] || { echo "--upper-tmpfs=$SHOCKER_UPPER_TMPFS: want MiB"; exit 1; }
   # --uidmap/--gidmap: already applied, when we re-exec'd rootless -- never silently ignored
   _userns_maps "$@"
   [[ "$USERNS_MAP" == / || "$USERNS_MAP" == "${SHOCKER_USERNS_MAP:-}" ]] || { echo "--uidmap/--gidmap:" \
     "only for rootless runs, by a regular user (not root, nor nested w/ SHOCKER_ROOTLESS set)"; exit 1; }
   # Parse flags
-  local interactive=0 do_rm=0 net=bridge net_given=0 vol
+  local interactive=0 do_rm=0 net=bridge net_given=0 vol cap_drop='' cap_add=''
   local -a volumes=() env_vars=()
-  TMPFS=()  # (for _ns_env)
+  TMPFS=(); CAPS=''  # (for _ns_env)
   while [[ "${1:-}" == -* ]]; do
     case "$1" in
       --tmpfs|--tmpfs=*)
@@ -731,6 +747,10 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
         TMPFS+=("$vol") ;;
       --uidmap|--gidmap) shift ;;
       --uidmap=*|--gidmap=*) ;;
+      --cap-drop) cap_drop+="${cap_drop:+,}${2:-}"; shift ;;
+      --cap-drop=*) cap_drop+="${cap_drop:+,}${1#*=}" ;;
+      --cap-add) cap_add+="${cap_add:+,}${2:-}"; shift ;;
+      --cap-add=*) cap_add+="${cap_add:+,}${1#*=}" ;;
       -i|-t|-it|-ti) interactive=1 ;;
       --rm) do_rm=1 ;;
       --net=*) net="${1#--net=}" net_given=1 ;;
@@ -742,6 +762,7 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
     esac
     shift
   done
+  [[ -n "$cap_drop$cap_add" ]] && { CAPS=$(_cap_arg "$cap_drop" "$cap_add") || exit 1; }
   [[ $net =~ ^(bridge|host|none)$ ]] || { echo "Unknown --net=$net (use bridge, host or none)"; exit 1; }
   if [[ $ROOTLESS -eq 1 && $net == bridge ]]; then
     # (the bridge needs real root: veth pairs, iptables NAT.  --net=host matches plain-dir mode.)
@@ -1020,6 +1041,21 @@ _ns_script='
     # (-L: eg: busybox images link it to /bin/busybox -- which, from here, is a host path)
     { [ -L "$_shk_r$_shk_p" ] || [ -x "$_shk_r$_shk_p" ]; } && { _shk_um=$_shk_p; break; }
   done
+  # --cap-drop/--cap-add: trim the capability BOUNDING set, & nothing else.  execve() recomputes a
+  # process permitted set as F(permitted) & bounding -- & for a uid 0 process exec-ing an ordinary
+  # binary F(permitted) is everything -- so the bounding set is what confines the command below,
+  # & trimming our own sets instead would hand it all back at that exec.  Ours stay as they are
+  # until then, so the mounts above & the pivot_root below still work.
+  # Setting it is a syscall (prctl), so it takes a helper: the image own setpriv, after the pivot.
+  set -- env -i "$@"
+  if [ -n "${_shk_caps:-}" ]; then
+    _shk_sp=
+    for _shk_p in /usr/bin/setpriv /bin/setpriv /usr/sbin/setpriv /sbin/setpriv; do
+      { [ -L "$_shk_r$_shk_p" ] || [ -x "$_shk_r$_shk_p" ]; } && { _shk_sp=$_shk_p; break; }
+    done
+    [ -n "$_shk_sp" ] || { echo "error: --cap-drop/--cap-add need setpriv (util-linux) in the image" >&2; exit 1; }
+    set -- "$_shk_sp" --bounding-set="$_shk_caps" "$@"
+  fi
   if [ -n "${_shk_pivot:-}" ] && [ -n "$_shk_pr" ] && [ -n "$_shk_um" ]; then
     mkdir -p "$_shk_r/.shk-oldroot"
     if cd "$_shk_r" && "$_shk_pr" . .shk-oldroot 2>/dev/null; then
@@ -1027,13 +1063,13 @@ _ns_script='
       # (never run w/ the host fs still there)
       "$_shk_um" -l /.shk-oldroot || { echo "error: could not detach the host fs" >&2; exit 1; }
       rmdir /.shk-oldroot 2>/dev/null
-      exec /bin/sh -c "cd \"$_shk_workdir\" && exec \"\$@\"" -- env -i "$@"
+      exec /bin/sh -c "cd \"$_shk_workdir\" && exec \"\$@\"" -- "$@"
     fi
     rmdir "$_shk_r/.shk-oldroot" 2>/dev/null
     # (eg: shocker nested in an older one, that chroot-ed: our root is no mount, so no pivot_root)
     echo "warning: pivot_root failed -- using chroot" >&2
   fi
-  exec chroot "$_shk_r" /bin/sh -c "cd \"$_shk_workdir\" && exec \"\$@\"" -- env -i "$@"
+  exec chroot "$_shk_r" /bin/sh -c "cd \"$_shk_workdir\" && exec \"\$@\"" -- "$@"
 '
 function _ns_sh() { # sets NS_SH: /bin/sh's args to run _ns_script
   # As a file in the store -- so ps shows `/bin/sh …/.ns.sh <args>`, not the whole script.
@@ -1075,8 +1111,9 @@ function _run_ns() { # <uuid> <root> <nvols> <workdir> [vol…] <cmd…>   (uses
 # - not as args: anyone on the host can read a process's args (ps), but its env only its own
 #   user & root -- like docker
 # - not as themselves: eg: a LD_PRELOAD must never apply to the host's unshare, mount & chroot
-function _ns_env() { # <nsroot> <nvols> <workdir> <nslo> <pivot>   (uses caller's CENV & TMPFS)
+function _ns_env() { # <nsroot> <nvols> <workdir> <nslo> <pivot>   (uses caller's CENV, TMPFS & CAPS)
   local i=0 kv
+  export _shk_caps="${CAPS:-}"
   # (--no-pivot: chroot, like before -- eg: to debug.  Like runc's & docker's --no-pivot.)
   export _shk_pivot="$5"; [[ -n "${SHOCKER_NO_PIVOT:-}" ]] && _shk_pivot=''
   for kv in ${TMPFS[@]+"${TMPFS[@]}"}; do i=$((i+1)); export "_shk_t_$i=$kv"; done

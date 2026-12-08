@@ -191,6 +191,37 @@ out=$($S --upper-tmpfs=x run --rm --net=none alpine true 2>&1); rc=$?
 check "--upper-tmpfs: bad size is an error"    '[[ $rc != 0 && "$out" == *"want MiB"* ]]'
 
 
+# ---- --cap-drop / --cap-add ----
+# (the full set, as a container has it by default: ffffffff on the low word.  Only where this
+#  host can mount /proc in a container -- nested in some, eg: a podman machine, it cannot)
+out=$($S run --rm --net=none alpine grep ^CapBnd /proc/self/status 2>&1)
+if [[ "$out" == *CapBnd* ]]; then
+  check "caps: full set by default"            '[[ "$out" == *ffffffff* ]]'
+else
+  echo "SKIPPED: caps: full set by default (no /proc in a container here)"
+fi
+out=$($S run --rm --net=none --cap-drop='sys admin' alpine true 2>&1); rc=$?
+check "--cap-drop: a space is a separator"     '[[ $rc != 0 && "$out" == *"unrecognized option"* ]]'
+for bad in 'foo;id' 'cap_$(id)' 'a-b'; do
+  out=$($S run --rm --net=none --cap-drop="$bad" alpine true 2>&1); rc=$?
+  check "--cap-drop '$bad': an error"          '[[ $rc != 0 && "$out" == *"not a capability name"* ]]'
+  check "--cap-drop '$bad': nothing started"   '[[ $(containers) == 0 && $(locks) == 0 ]]'
+done
+# busybox has a setpriv, but without --bounding-set: it must fail loudly, never run unconfined
+out=$($S run --rm --net=none --cap-drop=ALL --cap-add=chown alpine true 2>&1); rc=$?
+check "caps: w/o util-linux setpriv, no run"   '[[ $rc != 0 && "$out" == *setpriv* ]]'
+# an image w/ no setpriv at all: our own message, before anything runs
+mkdir -p "$T/nosp/bin" && cp /bin/busybox "$T/nosp/bin/sh" 2>/dev/null \
+  || cp /bin/sh "$T/nosp/bin/sh" 2>/dev/null
+out=$($S run --rm --net=none --cap-drop=ALL "$T/nosp" /bin/sh -c true 2>&1); rc=$?
+check "caps: no setpriv in the image, no run"  '[[ $rc != 0 && "$out" == *"need setpriv"* ]]'
+# NOTE: the positive case -- that the container really comes out w/ only the capabilities asked
+# for -- needs an image w/ util-linux's setpriv (eg: debian), so it is not tested here.  By hand:
+#   shocker --dest=deb pull debian:stable-slim
+#   shocker run --cap-drop=ALL --cap-add=chown,dac_override,fowner,kill deb \
+#     grep ^CapBnd /proc/self/status     # => 000000000000002b
+
+
 # ---- kept containers: ps, logs, commit, rm ----
 out=$($S run --net=none alpine sh -c 'echo made > /made; echo logged' 2>&1)
 PS=$(new_ps)

@@ -294,6 +294,33 @@ the image (eg: distroless), no `pivot_root` on the host, or a run w/o its own mo
 iSH)?  Then `chroot`, as before.  `--no-pivot` (like runc's & docker's) always uses `chroot`.
 `shocker exec` enters via the container's pid 1, so it works either way.
 
+**`--cap-drop=LIST` & `--cap-add=LIST`** (rootless or not), docker-style names, `ALL` included --
+`--cap-drop=ALL --cap-add=chown,dac_override,fowner,kill` (`CAP_CHOWN` & `chown` both do).  Off by
+default: without them a container keeps the full set, as before.
+
+Why you may want them: a container's pid 1 is root *in its own user namespace*, & so holds that
+namespace's whole capability set.  That is more than most workloads need.  With `CAP_SYS_ADMIN` it
+can `mount -o remount,rw` its own `-v src:dst:ro` volume & write to it; with `CAP_SYS_CHROOT`, on
+a `--no-pivot` run, it can climb back out of the `chroot`.
+
+What shocker sets is the capability **bounding** set, via the image's `setpriv` (util-linux), as
+the last thing before the container's command -- & the run fails if the image has no `setpriv`,
+rather than running unconfined.  (It has to be util-linux's: busybox's `setpriv`, eg: in alpine,
+has no `--bounding-set`, & says so.)  The bounding set is the one that sticks: `execve()` recomputes a
+process' permitted set as `F(permitted) & bounding`, & for a uid 0 process exec-ing an ordinary
+binary `F(permitted)` is everything -- so trimming a process' own sets instead gives it all back
+at its next `exec`.
+
+Two things worth knowing:
+- A container can get the full bounding set back in a **nested** user namespace (`unshare -U`),
+  which `pivot_root` leaves it free to create.  Those capabilities are real, but only over what
+  that new namespace owns: not the mount namespace the `-v` volumes live in, so the `:ro` above
+  stays `ro`.  Mounts it inherits into a mount namespace of its own are locked `ro` by the kernel,
+  too.  It can mount in that new namespace -- which is what lets shocker-in-shocker still work.
+- With **`--no-pivot`**, `chroot` leaves the container unable to create that nested namespace, so
+  the drop is absolute -- & shocker-in-shocker will not work inside it.  Dropping capabilities &
+  `--no-pivot` together is a deliberate combination: it confines harder, & nests not at all.
+
 ## btrfs /var/shocker setup
 ```sh
 # 1. Install btrfs tools if needed
