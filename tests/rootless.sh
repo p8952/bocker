@@ -222,6 +222,27 @@ out=$($S run --rm --net=none --no-new-privs "$T/nosp" /bin/sh -c true 2>&1); rc=
 check "--no-new-privs: alone, needs setpriv"   '[[ $rc != 0 && "$out" == *"need setpriv"* ]]'
 check "--no-new-privs: nothing started"        '[[ $(containers) == 0 && $(locks) == 0 ]]'
 
+# ---- --cap-drop=ALL in two stages (@see _run_ns) ----
+# Everything but shocker's own caps goes before the unshare, w/ the HOST setpriv; the image is
+# left a few ancient names to drop & never the word "all" -- so its setpriv may be any vintage.
+HOSTSP=''
+for p in ${SHOCKER_SETPRIV:-} /usr/bin/setpriv /bin/setpriv /usr/sbin/setpriv /sbin/setpriv; do
+  if [[ -x "$p" ]] && { "$p" --help 2>&1 || true; } | grep -q -- --bounding-set; then HOSTSP=$p; break; fi
+done
+if [[ -n "$HOSTSP" ]]; then
+  # keeping exactly what shocker needs leaves stage 2 empty: alpine runs, w/ only busybox's setpriv
+  $S run --rm --net=none --cap-drop=ALL \
+    --cap-add=chown,dac_override,fowner,setpcap,net_admin,sys_chroot,sys_admin alpine true 2>/dev/null
+  check "staged: our own caps need no image setpriv" '[[ $? == 0 ]]'
+  # & anything else is left to the image by name -- busybox rejects it, & says what it got
+  out=$($S run --rm --net=none --cap-drop=ALL --cap-add=chown,kill alpine true 2>&1)
+  check "staged: the image is never given \"all\"" '[[ "$out" != *bounding-set=-all* ]]'
+  check "staged: it is given our caps by name"    '[[ "$out" == *-sys_admin,-sys_chroot,* ]]'
+  check "staged: & not one the caller kept"       '[[ "$out" != *-chown* ]]'
+else
+  echo "SKIPPED: two-stage --cap-drop (no util-linux setpriv on this host)"
+fi
+
 # NOTE: the positive cases -- that the container really comes out w/ only the capabilities asked
 # for, & w/ NoNewPrivs set -- need an image w/ util-linux's setpriv (eg: debian), so they are not
 # tested here.  By hand:

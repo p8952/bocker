@@ -727,6 +727,40 @@ function _cap_arg() { # <drop-list> <add-list>  -- echoes eg: -all,+chown,+kill
   echo "$out"
 }
 
+# What shocker own namespace setup needs for itself, before the command runs: the volume mounts &
+# pivot_root, lo in a fresh netns, & the setpriv below (PR_CAPBSET_DROP wants setpcap).
+# @see _run_ns, which drops everything *else* up front so that the setpriv in the image has only
+# these few, ancient names left to drop -- never the word "all".
+SHK_NS_CAPS='sys_admin sys_chroot net_admin setpcap chown dac_override fowner'
+
+# <list> -> validated lowercase capability names, space separated (docker CAP_CHOWN -> chown)
+function _cap_names() {
+  local c out=''
+  for c in ${1//,/ }; do
+    c=${c,,}; c=${c#cap_}
+    [[ "$c" =~ ^[a-z_]+$ ]] || { echo "--cap-add $c: not a capability name" >&2; return 1; }
+    out+="${out:+ }$c"
+  done
+  echo "$out"
+}
+
+# A setpriv on the HOST that can set a bounding set: util-linux, not busybox.  Echoes it, or
+# nothing.  (Looked for once -- this runs per container.)
+_HOST_SETPRIV='' _HOST_SETPRIV_SEEN=0
+function _host_setpriv() {
+  local p
+  if [[ $_HOST_SETPRIV_SEEN -eq 0 ]]; then
+    _HOST_SETPRIV_SEEN=1
+    for p in "${SHOCKER_SETPRIV:-}" /usr/bin/setpriv /bin/setpriv /usr/sbin/setpriv /sbin/setpriv; do
+      [[ -n "$p" ]] || continue
+      if [[ -x "$p" ]] && { "$p" --help 2>&1 || true; } | grep -q -- --bounding-set; then
+        _HOST_SETPRIV=$p; break
+      fi
+    done
+  fi
+  echo "$_HOST_SETPRIV"
+}
+
 function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] [--upper-tmpfs=MiB] [--no-pivot] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [--tmpfs dst[:opts]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] [--cap-drop=LIST] [--cap-add=LIST] [--no-new-privs] <image_id | directory> [command]
   [[ "${SHOCKER_UPPER_TMPFS:-0}" =~ ^[0-9]+$ ]] || { echo "--upper-tmpfs=$SHOCKER_UPPER_TMPFS: want MiB" >&2; exit 1; }
   # --uidmap/--gidmap: already applied, when we re-exec'd rootless -- never silently ignored
@@ -736,7 +770,7 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
   # Parse flags
   local interactive=0 do_rm=0 net=bridge net_given=0 vol cap_drop='' cap_add=''
   local -a volumes=() env_vars=()
-  TMPFS=(); CAPS=''; NNP=''  # (for _ns_env)
+  TMPFS=(); CAPS=''; NNP=''; CAPS_ALL=0; CAPS_KEEP=''  # (for _ns_env & _run_ns)
   while [[ "${1:-}" == -* ]]; do
     case "$1" in
       --tmpfs|--tmpfs=*)
@@ -766,6 +800,12 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
     shift
   done
   [[ -n "$cap_drop$cap_add" ]] && { CAPS=$(_cap_arg "$cap_drop" "$cap_add") || exit 1; }
+  # --cap-drop=ALL is the only form where the keep set is exactly known (--cap-drop=foo means
+  # "all but foo", & what "all" is depends on the running kernel) -- so only that one can be
+  # staged.  @see _run_ns
+  if [[ ",${cap_drop,,}," == *,all,* ]]; then
+    CAPS_ALL=1; CAPS_KEEP=$(_cap_names "$cap_add") || exit 1
+  fi
   [[ $net =~ ^(bridge|host|none)$ ]] || { echo "Unknown --net=$net (use bridge, host or none)" >&2; exit 1; }
   if [[ $ROOTLESS -eq 1 && $net == bridge ]]; then
     # (the bridge needs real root: veth pairs, iptables NAT.  --net=host matches plain-dir mode.)
@@ -1065,7 +1105,11 @@ _ns_script='
     [ -n "$_shk_sp" ] || { echo "error: --cap-drop/--cap-add/--no-new-privs need setpriv (util-linux) in the image" >&2; exit 1; }
     if [ -n "${_shk_nnp:-}" ]; then set -- --no-new-privs "$@"; fi
     if [ -n "${_shk_caps:-}" ]; then
-      set -- --bounding-set="$_shk_caps" --inh-caps=-all --ambient-caps=-all "$@"
+      if [ -n "${_shk_clearih:-}" ]; then
+        set -- --bounding-set="$_shk_caps" --inh-caps=-all --ambient-caps=-all "$@"
+      else
+        set -- --bounding-set="$_shk_caps" "$@"   # (staged: _run_ns cleared those already)
+      fi
     fi
     set -- "$_shk_sp" "$@"
   fi
@@ -1108,14 +1152,40 @@ function _run_ns() { # <uuid> <root> <nvols> <workdir> [vol…] <cmd…>   (uses
     netns=()
     [[ $net == none ]] && ns_flags=-fmuipn nslo=x
   fi
+  # --cap-drop=ALL in two stages.  The drop has to come after our mounts & pivot_root, which is
+  # why it needs a helper inside the image -- but that is only true of the few capabilities we
+  # use ourselves (SHK_NS_CAPS).  Everything else can go here, up front, w/ the HOST setpriv,
+  # which matches the running kernel.  What is left for the image to drop is then a handful of
+  # names from 2.6, so its setpriv may be as old as it likes: an image needs no new libcap-ng,
+  # & "setpriv: libcap-ng is too old for \"all\" caps" cannot happen.  The end state is identical.
+  # (PR_CAPBSET_DROP only trims the bounding set -- our own permitted stays, so the mounts below
+  #  still work.  Inheritable & ambient are cleared here too: they only ever shrink, & doing it
+  #  here keeps the word "all" away from the image setpriv entirely.)
+  # No util-linux setpriv on the host?  Then nothing is staged & the image does it all, as before.
+  local -a pre=(); local clearih=x
+  if [[ ${CAPS_ALL:-0} -eq 1 ]]; then
+    local sp c keep='' drop=''
+    sp=$(_host_setpriv)
+    if [[ -n "$sp" ]]; then
+      for c in $SHK_NS_CAPS; do
+        [[ " ${CAPS_KEEP:-} " == *" $c "* ]] || drop+=",-$c"
+      done
+      for c in ${CAPS_KEEP:-} $SHK_NS_CAPS; do
+        [[ ",$keep," == *",+$c,"* ]] || keep+=",+$c"
+      done
+      pre=("$sp" "--bounding-set=-all$keep" --inh-caps=-all --ambient-caps=-all --)
+      CAPS="${drop#,}"; clearih=''   # (stage 2: only these, by name -- & no inh/ambient "all")
+    fi
+  fi
   # --kill-child: if unshare gets killed, the container's pid 1 is killed too -- & w/ it,
   # everything in the container's pid namespace.  SIGKILL it: --fork blocks SIGINT & SIGTERM.
   # (a subshell, for _ns_env's exports -- _cg_exec execs, so it's unshare in ps, no extra bash)
-  ( _ns_env "$nsroot" "$nvols" "$workdir" "$nslo" x
+  ( _ns_env "$nsroot" "$nvols" "$workdir" "$nslo" x "$clearih"
     _cg_exec "$uuid" \
       ${netns[@]+"${netns[@]}"} \
-        "$UNSHARE" $ns_flags --propagation private ${KILL_CHILD[@]+"${KILL_CHILD[@]}"} \
-          /bin/sh "${NS_SH[@]}" "$@" )
+        ${pre[@]+"${pre[@]}"} \
+          "$UNSHARE" $ns_flags --propagation private ${KILL_CHILD[@]+"${KILL_CHILD[@]}"} \
+            /bin/sh "${NS_SH[@]}" "$@" )
 }
 
 # Exports what the ns script needs.  Call in a subshell, just before exec'ing it.
@@ -1124,9 +1194,10 @@ function _run_ns() { # <uuid> <root> <nvols> <workdir> [vol…] <cmd…>   (uses
 # - not as args: anyone on the host can read a process's args (ps), but its env only its own
 #   user & root -- like docker
 # - not as themselves: eg: a LD_PRELOAD must never apply to the host's unshare, mount & chroot
-function _ns_env() { # <nsroot> <nvols> <workdir> <nslo> <pivot>  (uses caller CENV, TMPFS, CAPS, NNP)
+function _ns_env() { # <nsroot> <nvols> <workdir> <nslo> <pivot> <clear inh&amb>  (CENV, TMPFS, CAPS, NNP)
   local i=0 kv
-  export _shk_caps="${CAPS:-}" _shk_nnp="${NNP:-}"
+  # (${6-x}: unset means clear -- only a caller that staged the clear itself passes an empty one)
+  export _shk_caps="${CAPS:-}" _shk_nnp="${NNP:-}" _shk_clearih="${6-x}"
   # (--no-pivot: chroot, like before -- eg: to debug.  Like runc's & docker's --no-pivot.)
   export _shk_pivot="$5"; [[ -n "${SHOCKER_NO_PIVOT:-}" ]] && _shk_pivot=''
   for kv in ${TMPFS[@]+"${TMPFS[@]}"}; do i=$((i+1)); export "_shk_t_$i=$kv"; done
