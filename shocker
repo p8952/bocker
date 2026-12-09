@@ -727,7 +727,7 @@ function _cap_arg() { # <drop-list> <add-list>  -- echoes eg: -all,+chown,+kill
   echo "$out"
 }
 
-function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] [--upper-tmpfs=MiB] [--no-pivot] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [--tmpfs dst[:opts]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] [--cap-drop=LIST] [--cap-add=LIST] <image_id | directory> [command]
+function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] [--upper-tmpfs=MiB] [--no-pivot] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [--tmpfs dst[:opts]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] [--cap-drop=LIST] [--cap-add=LIST] [--no-new-privs] <image_id | directory> [command]
   [[ "${SHOCKER_UPPER_TMPFS:-0}" =~ ^[0-9]+$ ]] || { echo "--upper-tmpfs=$SHOCKER_UPPER_TMPFS: want MiB" >&2; exit 1; }
   # --uidmap/--gidmap: already applied, when we re-exec'd rootless -- never silently ignored
   _userns_maps "$@"
@@ -736,7 +736,7 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
   # Parse flags
   local interactive=0 do_rm=0 net=bridge net_given=0 vol cap_drop='' cap_add=''
   local -a volumes=() env_vars=()
-  TMPFS=(); CAPS=''  # (for _ns_env)
+  TMPFS=(); CAPS=''; NNP=''  # (for _ns_env)
   while [[ "${1:-}" == -* ]]; do
     case "$1" in
       --tmpfs|--tmpfs=*)
@@ -751,6 +751,7 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
       --cap-drop=*) cap_drop+="${cap_drop:+,}${1#*=}" ;;
       --cap-add) cap_add+="${cap_add:+,}${2:-}"; shift ;;
       --cap-add=*) cap_add+="${cap_add:+,}${1#*=}" ;;
+      --no-new-privs) NNP=1 ;;
       -i|-t|-it|-ti) interactive=1 ;;
       --rm) do_rm=1 ;;
       --net=*) net="${1#--net=}" net_given=1 ;;
@@ -1043,20 +1044,30 @@ _ns_script='
     # (-L: eg: busybox images link it to /bin/busybox -- which, from here, is a host path)
     { [ -L "$_shk_r$_shk_p" ] || [ -x "$_shk_r$_shk_p" ]; } && { _shk_um=$_shk_p; break; }
   done
-  # --cap-drop/--cap-add: trim the capability BOUNDING set, & nothing else.  execve() recomputes a
-  # process permitted set as F(permitted) & bounding -- & for a uid 0 process exec-ing an ordinary
-  # binary F(permitted) is everything -- so the bounding set is what confines the command below,
-  # & trimming our own sets instead would hand it all back at that exec.  Ours stay as they are
-  # until then, so the mounts above & the pivot_root below still work.
-  # Setting it is a syscall (prctl), so it takes a helper: the image own setpriv, after the pivot.
+  # --cap-drop/--cap-add: trim the capability BOUNDING set -- & clear the INHERITABLE & AMBIENT
+  # ones with it.  For a uid 0 process exec-ing an ordinary binary the kernel recomputes the
+  # permitted set as  bounding | inheritable | ambient , so the bounding set alone is no ceiling:
+  # a capability the caller holds in either of the other two walks straight past a --cap-drop, &
+  # goes on doing so at every further exec.  All three, or it is no drop at all.
+  # (Trimming our own *permitted* set instead would do nothing at all -- that same rule hands it
+  # back at the exec.  Ours stay as they are until then, so the mounts above & the pivot_root
+  # below still work.)
+  # Setting these is a syscall (prctl), so it takes a helper: the image own setpriv, after the
+  # pivot.  --no-new-privs rides on the same helper, but is never implied by --cap-drop: it closes
+  # neither path above (it stops execve() *gaining* privilege from a setuid bit or a file
+  # capability), & an image that needs one then breaks quietly.  So the caller asks for it.
   set -- env -i "$@"
-  if [ -n "${_shk_caps:-}" ]; then
+  if [ -n "${_shk_caps:-}${_shk_nnp:-}" ]; then
     _shk_sp=
     for _shk_p in /usr/bin/setpriv /bin/setpriv /usr/sbin/setpriv /sbin/setpriv; do
       { [ -L "$_shk_r$_shk_p" ] || [ -x "$_shk_r$_shk_p" ]; } && { _shk_sp=$_shk_p; break; }
     done
-    [ -n "$_shk_sp" ] || { echo "error: --cap-drop/--cap-add need setpriv (util-linux) in the image" >&2; exit 1; }
-    set -- "$_shk_sp" --bounding-set="$_shk_caps" "$@"
+    [ -n "$_shk_sp" ] || { echo "error: --cap-drop/--cap-add/--no-new-privs need setpriv (util-linux) in the image" >&2; exit 1; }
+    if [ -n "${_shk_nnp:-}" ]; then set -- --no-new-privs "$@"; fi
+    if [ -n "${_shk_caps:-}" ]; then
+      set -- --bounding-set="$_shk_caps" --inh-caps=-all --ambient-caps=-all "$@"
+    fi
+    set -- "$_shk_sp" "$@"
   fi
   if [ -n "${_shk_pivot:-}" ] && [ -n "$_shk_pr" ] && [ -n "$_shk_um" ]; then
     mkdir -p "$_shk_r/.shk-oldroot"
@@ -1113,9 +1124,9 @@ function _run_ns() { # <uuid> <root> <nvols> <workdir> [vol…] <cmd…>   (uses
 # - not as args: anyone on the host can read a process's args (ps), but its env only its own
 #   user & root -- like docker
 # - not as themselves: eg: a LD_PRELOAD must never apply to the host's unshare, mount & chroot
-function _ns_env() { # <nsroot> <nvols> <workdir> <nslo> <pivot>   (uses caller's CENV, TMPFS & CAPS)
+function _ns_env() { # <nsroot> <nvols> <workdir> <nslo> <pivot>  (uses caller CENV, TMPFS, CAPS, NNP)
   local i=0 kv
-  export _shk_caps="${CAPS:-}"
+  export _shk_caps="${CAPS:-}" _shk_nnp="${NNP:-}"
   # (--no-pivot: chroot, like before -- eg: to debug.  Like runc's & docker's --no-pivot.)
   export _shk_pivot="$5"; [[ -n "${SHOCKER_NO_PIVOT:-}" ]] && _shk_pivot=''
   for kv in ${TMPFS[@]+"${TMPFS[@]}"}; do i=$((i+1)); export "_shk_t_$i=$kv"; done

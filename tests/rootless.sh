@@ -215,11 +215,24 @@ mkdir -p "$T/nosp/bin" && cp /bin/busybox "$T/nosp/bin/sh" 2>/dev/null \
   || cp /bin/sh "$T/nosp/bin/sh" 2>/dev/null
 out=$($S run --rm --net=none --cap-drop=ALL "$T/nosp" /bin/sh -c true 2>&1); rc=$?
 check "caps: no setpriv in the image, no run"  '[[ $rc != 0 && "$out" == *"need setpriv"* ]]'
-# NOTE: the positive case -- that the container really comes out w/ only the capabilities asked
-# for -- needs an image w/ util-linux's setpriv (eg: debian), so it is not tested here.  By hand:
+
+# ---- --no-new-privs ----
+# (same helper as --cap-drop, so the same requirement -- & on its own, w/o any --cap-drop)
+out=$($S run --rm --net=none --no-new-privs "$T/nosp" /bin/sh -c true 2>&1); rc=$?
+check "--no-new-privs: alone, needs setpriv"   '[[ $rc != 0 && "$out" == *"need setpriv"* ]]'
+check "--no-new-privs: nothing started"        '[[ $(containers) == 0 && $(locks) == 0 ]]'
+
+# NOTE: the positive cases -- that the container really comes out w/ only the capabilities asked
+# for, & w/ NoNewPrivs set -- need an image w/ util-linux's setpriv (eg: debian), so they are not
+# tested here.  By hand:
 #   shocker --dest=deb pull debian:stable-slim
 #   shocker run --cap-drop=ALL --cap-add=chown,dac_override,fowner,kill deb \
-#     grep ^CapBnd /proc/self/status     # => 000000000000002b
+#     grep -E '^Cap(Bnd|Prm|Inh|Amb)' /proc/self/status    # => Bnd & Prm 2b, Inh & Amb 0
+# & that an inheritable or ambient capability the caller holds does NOT walk past the drop:
+#   setpriv --inh-caps=+sys_admin --ambient-caps=+sys_admin -- \
+#     shocker run --cap-drop=ALL --cap-add=chown deb grep ^CapPrm /proc/self/status   # => 1
+#   shocker run --no-new-privs deb grep ^NoNewPrivs /proc/self/status   # => 1
+#   shocker run --cap-drop=ALL deb grep ^NoNewPrivs /proc/self/status   # => 0, never implied
 
 
 # ---- our errors go to stderr, never to the command's stdout ----
