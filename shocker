@@ -154,13 +154,13 @@ function btrfs_check() {
     # overlay can't stack on overlayfs (eg: inside a container) & NFS lacks what it needs
     case "$(stat -f -c %T "$shocker_root" 2>/dev/null)" in
       overlayfs|nfs*) echo "$shocker_root is on $(stat -f -c %T "$shocker_root") -- can't hold overlay" \
-                        "containers.  Set SHOCKER_ROOT to a dir on eg: ext4, xfs or tmpfs."; exit 1 ;;
+                        "containers.  Set SHOCKER_ROOT to a dir on eg: ext4, xfs or tmpfs." >&2; exit 1 ;;
     esac
     return
   fi
   # Ensure the btrfs root exists (user must have a btrfs filesystem mounted here)
   if [[ ! -d "$shocker_root" ]]; then
-    echo "mount a btrfs filesystem at $shocker_root first - see README.md for suggestion"
+    echo "mount a btrfs filesystem at $shocker_root first - see README.md for suggestion" >&2
     exit 1
   fi
 }
@@ -202,7 +202,7 @@ function _whiteouts() { # <root> <file: the layer's extracted paths, one per lin
     # never follow a symlink out of the image: the marker's dir must really be in <root>
     real="$(realpath -- "$root/$d" 2>/dev/null)" || continue
     if [[ "$real" != "$root" && "$real" != "$root"/* ]]; then
-      echo "Ignoring whiteout $p (outside the image)"
+      echo "Ignoring whiteout $p (outside the image)" >&2
       continue
     fi
     if [[ "$name" == .wh..wh..opq ]]; then
@@ -359,7 +359,7 @@ function shocker_init() { #HELP Create an image from a directory:\nSHOCKER init 
     [[ ! -f "$shocker_root/$uuid/shocker/source" ]] && echo "$1" > "$shocker_root/$uuid/shocker/source"
     echo "Created: $uuid"
   else
-    echo "No directory named '$1' exists" && exit 1
+    echo "No directory named '$1' exists" >&2 && exit 1
   fi
 }
 
@@ -420,7 +420,7 @@ function shocker_pull() { #HELP Pull an image from Docker Hub (v2 API):\nSHOCKER
       token="$(curl -fsSL \
         "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${name}:pull" \
         | grep -o '"token":"[^"]*"' | cut -d'"' -f4)"
-      [[ -z "$token" ]] && echo "Failed to authenticate for '$name'" && exit 1
+      [[ -z "$token" ]] && echo "Failed to authenticate for '$name'" >&2 && exit 1
       auth_hdr=(-H "Authorization: Bearer $token")
     fi
     return 0
@@ -499,7 +499,7 @@ function shocker_pull() { #HELP Pull an image from Docker Hub (v2 API):\nSHOCKER
     target_digest="$(echo "$manifest" | jq -r --arg arch "$arch" '[.manifests[]
       | select(.platform.architecture == $arch and (.platform.os // "linux") == "linux")][0].digest
       // empty' 2>/dev/null)"
-    [[ -z "$target_digest" ]] && echo "No image for arch '$arch' in '$name:$tag'" && exit 1
+    [[ -z "$target_digest" ]] && echo "No image for arch '$arch' in '$name:$tag'" >&2 && exit 1
     manifest="$(curl -fsSL \
       ${auth_hdr[@]+"${auth_hdr[@]}"} \
       -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
@@ -510,7 +510,7 @@ function shocker_pull() { #HELP Pull an image from Docker Hub (v2 API):\nSHOCKER
   # Extract only layer digests (exclude the config blob which is not a tarball)
   local layers
   layers="$(echo "$manifest" | jq -r '.layers[]?.digest' 2>/dev/null)"
-  [[ -z "$layers" ]] && echo "No image '$name:$tag' found or unsupported manifest" && exit 1
+  [[ -z "$layers" ]] && echo "No image '$name:$tag' found or unsupported manifest" >&2 && exit 1
 
   # Create btrfs subvolume up front; pipe each layer blob directly into tar — zero /tmp usage.
   # SHOCKER_DEST bypasses btrfs and unpacks straight into a plain directory instead.
@@ -557,7 +557,7 @@ function shocker_pull() { #HELP Pull an image from Docker Hub (v2 API):\nSHOCKER
         "$registry/$name/blobs/$digest")"
       if [[ -n "$cdn_url" ]]; then
         curl -fsSL "$cdn_url" \
-          || { echo "Layer download failed. Set SHOCKER_REGISTRY to a pull-through mirror." && exit 1; }
+          || { echo "Layer download failed. Set SHOCKER_REGISTRY to a pull-through mirror." >&2 && exit 1; }
       else
         curl -fsSL ${auth_hdr[@]+"${auth_hdr[@]}"} "$registry/$name/blobs/$digest"
       fi
@@ -597,7 +597,7 @@ function shocker_pull() { #HELP Pull an image from Docker Hub (v2 API):\nSHOCKER
 }
 
 function shocker_rm() { #HELP Delete an image or container:\nSHOCKER rm <image_id or container_id>
-  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" && exit 1
+  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" >&2 && exit 1
   _subvol_delete "$shocker_root/$1"
   _cg_delete "$1"
   rm -f "$shocker_root/.rm/$1" "$shocker_root/.pull/$1"
@@ -606,7 +606,7 @@ function shocker_rm() { #HELP Delete an image or container:\nSHOCKER rm <image_i
 
 function shocker_prune() { #HELP Delete orphaned containers, half-done pulls & images replaced by newer pulls (_none_), unless in use:\nSHOCKER prune [min_age_secs (default 10800: 3h)]
   local min_age="${1:-10800}" lock src img id now
-  [[ "$min_age" =~ ^[0-9]+$ ]] || { echo "min_age: want seconds"; exit 1; }
+  [[ "$min_age" =~ ^[0-9]+$ ]] || { echo "min_age: want seconds" >&2; exit 1; }
   now=$(date +%s)
 
   # Orphaned containers: an --rm run that died before its cleanup (eg: SIGKILL, reboot), so nothing
@@ -728,11 +728,11 @@ function _cap_arg() { # <drop-list> <add-list>  -- echoes eg: -all,+chown,+kill
 }
 
 function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] [--upper-tmpfs=MiB] [--no-pivot] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [--tmpfs dst[:opts]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] [--cap-drop=LIST] [--cap-add=LIST] <image_id | directory> [command]
-  [[ "${SHOCKER_UPPER_TMPFS:-0}" =~ ^[0-9]+$ ]] || { echo "--upper-tmpfs=$SHOCKER_UPPER_TMPFS: want MiB"; exit 1; }
+  [[ "${SHOCKER_UPPER_TMPFS:-0}" =~ ^[0-9]+$ ]] || { echo "--upper-tmpfs=$SHOCKER_UPPER_TMPFS: want MiB" >&2; exit 1; }
   # --uidmap/--gidmap: already applied, when we re-exec'd rootless -- never silently ignored
   _userns_maps "$@"
   [[ "$USERNS_MAP" == / || "$USERNS_MAP" == "${SHOCKER_USERNS_MAP:-}" ]] || { echo "--uidmap/--gidmap:" \
-    "only for rootless runs, by a regular user (not root, nor nested w/ SHOCKER_ROOTLESS set)"; exit 1; }
+    "only for rootless runs, by a regular user (not root, nor nested w/ SHOCKER_ROOTLESS set)" >&2; exit 1; }
   # Parse flags
   local interactive=0 do_rm=0 net=bridge net_given=0 vol cap_drop='' cap_add=''
   local -a volumes=() env_vars=()
@@ -743,7 +743,7 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
         if [[ "$1" == --tmpfs ]]; then vol="${2:-}"; shift; else vol="${1#*=}"; fi
         # dst: absolute.  opts: mount -o's, eg: size=64m,exec
         [[ "$vol" =~ ^/[^:]*(:[A-Za-z0-9=,._-]+)?$ ]] \
-          || { echo "--tmpfs $vol: want /dst[:opts], eg: /tmp:size=64m,exec"; exit 1; }
+          || { echo "--tmpfs $vol: want /dst[:opts], eg: /tmp:size=64m,exec" >&2; exit 1; }
         TMPFS+=("$vol") ;;
       --uidmap|--gidmap) shift ;;
       --uidmap=*|--gidmap=*) ;;
@@ -758,15 +758,17 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
       --mount) vol=$(_mount_vol "$2") || exit 1; volumes+=("$vol"); shift ;;
       --mount=*) vol=$(_mount_vol "${1#--mount=}") || exit 1; volumes+=("$vol") ;;
       -e) env_vars+=("$2"); shift ;;
-      *) echo "Unknown flag: $1" && exit 1 ;;
+      # >&2, like every error here: our stdout *is* the command's stdout, & a caller may speak a
+      # protocol over it, eg: `shocker run … rsync --server` -- a stray line there is read as data.
+      *) echo "Unknown flag: $1" >&2 && exit 1 ;;
     esac
     shift
   done
   [[ -n "$cap_drop$cap_add" ]] && { CAPS=$(_cap_arg "$cap_drop" "$cap_add") || exit 1; }
-  [[ $net =~ ^(bridge|host|none)$ ]] || { echo "Unknown --net=$net (use bridge, host or none)"; exit 1; }
+  [[ $net =~ ^(bridge|host|none)$ ]] || { echo "Unknown --net=$net (use bridge, host or none)" >&2; exit 1; }
   if [[ $ROOTLESS -eq 1 && $net == bridge ]]; then
     # (the bridge needs real root: veth pairs, iptables NAT.  --net=host matches plain-dir mode.)
-    [[ $net_given -eq 1 ]] && { echo "rootless: --net=bridge is unsupported (use host or none)"; exit 1; }
+    [[ $net_given -eq 1 ]] && { echo "rootless: --net=bridge is unsupported (use host or none)" >&2; exit 1; }
     net=host
   fi
 
@@ -781,9 +783,9 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
     # Allow "alpine" or "alpine:latest"
     if [[ "$img" != img-* && "$img" != ps-* ]]; then
       img=$(_img_id "$img")
-      [[ -z "$img" ]] && echo "No image named '$1' exists" && exit 1
+      [[ -z "$img" ]] && echo "No image named '$1' exists" >&2 && exit 1
     fi
-    [[ "$(shocker_check "$img")" == 1 ]] && echo "No image named '$img' exists" && exit 1
+    [[ "$(shocker_check "$img")" == 1 ]] && echo "No image named '$img' exists" >&2 && exit 1
     meta="$shocker_root/$img/shocker"
   fi
 
@@ -792,7 +794,7 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
   if [[ ${#cmd_args[@]} -eq 0 ]]; then
     local ep_file="$meta/entrypoint"
     [[ -f "$ep_file" ]] && mapfile -t cmd_args < <(jq -r '.[]' "$ep_file") 2>/dev/null || true
-    [[ ${#cmd_args[@]} -eq 0 ]] && echo "No command specified (and image has no ENTRYPOINT/CMD)" && exit 1
+    [[ ${#cmd_args[@]} -eq 0 ]] && echo "No command specified (and image has no ENTRYPOINT/CMD)" >&2 && exit 1
   fi
   local workdir='/'
   local wd_file="$meta/workdir"
@@ -851,7 +853,7 @@ function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [-
   while true; do
     uuid="ps-$(_uuid)"
     [[ "$(shocker_check "$uuid")" == 1 ]] && break
-    echo "UUID conflict, retrying…"
+    echo "UUID conflict, retrying…" >&2
   done
 
   # --net=host: share the host's network namespace.  none: own netns w/ just loopback.
@@ -1124,29 +1126,29 @@ function _ns_env() { # <nsroot> <nvols> <workdir> <nslo> <pivot>   (uses caller'
 }
 
 function shocker_exec() { #HELP Execute a command in a running container:\nSHOCKER exec <container_id> <command>
-  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" && exit 1
+  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" >&2 && exit 1
   # Find the unshare process that owns this container's namespace
   local cid
   cid="$(ps -eo pid,args \
     | awk -v u="$1" '$0 ~ "unshare.*"u {print $1}' \
     | head -1)"
-  [[ -z "$cid" ]] && echo "Container '$1' exists but is not running" && exit 1
+  [[ -z "$cid" ]] && echo "Container '$1' exists but is not running" >&2 && exit 1
   # its pid 1 (unshare's child): in all its namespaces, & w/ its root -- the container's, whether
   # pivot_root-ed or chroot-ed
   local pid1; pid1="$(pgrep -P "$cid" | head -1)"
-  [[ -z "$pid1" ]] && echo "Container '$1' exists but is not running" && exit 1
+  [[ -z "$pid1" ]] && echo "Container '$1' exists but is not running" >&2 && exit 1
   nsenter -t "$pid1" -m -u -i -n -p -r -w "${@:2}"
 }
 
 function shocker_logs() { #HELP View logs from a container:\nSHOCKER logs <container_id>
-  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" && exit 1
+  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" >&2 && exit 1
   _ps_mount "$1"
   cat "$shocker_root/$1/$1.log"
 }
 
 function shocker_commit() { #HELP Commit a container to an image:\nSHOCKER commit <container_id> <image_id>
-  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" && exit 1
-  [[ "$(shocker_check "$2")" == 1 ]] && echo "No image named '$2' exists" && exit 1
+  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" >&2 && exit 1
+  [[ "$(shocker_check "$2")" == 1 ]] && echo "No image named '$2' exists" >&2 && exit 1
   _ps_mount "$1"
   # copy first: under overlay, the container may be layered on the very image we're replacing
   local tmp="$shocker_root/.commit-$2"

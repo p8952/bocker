@@ -222,6 +222,17 @@ check "caps: no setpriv in the image, no run"  '[[ $rc != 0 && "$out" == *"need 
 #     grep ^CapBnd /proc/self/status     # => 000000000000002b
 
 
+# ---- our errors go to stderr, never to the command's stdout ----
+# (a caller may be speaking a protocol over it, eg: `shocker run … rsync --server`, & would read a
+#  message there as data.  An unknown flag -- an older shocker, a newer caller -- is the likely one.)
+for bad in --no-such-flag --net=nope; do
+  out=$($S run "$bad" alpine true 2>/dev/null); rc=$?
+  check "$bad: the error isn't on stdout"     '[[ $rc != 0 && -z "$out" ]]'
+done
+out=$($S run --rm --net=none no-such-image true 2>/dev/null); rc=$?
+check "unknown image: the error isn't on stdout" '[[ $rc != 0 && -z "$out" ]]'
+
+
 # ---- kept containers: ps, logs, commit, rm ----
 out=$($S run --net=none alpine sh -c 'echo made > /made; echo logged' 2>&1)
 PS=$(new_ps)
