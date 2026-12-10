@@ -346,6 +346,7 @@ Where the host has no util-linux `setpriv` to lend, shocker falls back to the im
 the run rather than running unconfined if there is none there either.  (It has to be util-linux's:
 busybox's `setpriv`, eg: in alpine, has no `--bounding-set`, & says so.
 (`apk add setpriv` in your image to fix if you hit this))
+`SHOCKER_SETPRIV=/path/to/setpriv` picks which one to lend, like `SHOCKER_UNSHARE` above.
 
 **`--no-new-privs`** (rootless or not): `PR_SET_NO_NEW_PRIVS`, so no later `execve()` can gain
 privilege -- from a setuid/setgid bit, or a file capability.  Deliberately *not* implied by

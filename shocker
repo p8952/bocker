@@ -35,6 +35,10 @@ done
 # distro's (--uidmap/--gidmap need 2.40+; ubuntu focal has 2.34)
 UNSHARE="${SHOCKER_UNSHARE:-unshare}"
 
+# Likewise the util-linux setpriv to lend a container for --cap-drop/--cap-add/--no-new-privs:
+# SHOCKER_SETPRIV=/path/to/setpriv.  Else the usual bin & sbin paths, first one w/ --bounding-set
+# (busybox's hasn't).  @see _host_setpriv & _setpriv_helper
+
 # run --uidmap / --gidmap  container_id:host_id:count  (repeatable) -- like podman, except host_id
 # is the real host id (podman rootless: an offset into your /etc/subuid range).  Only for rootless
 # runs: they map the user namespace we re-exec in (below), instead of just root => us.  So they're
