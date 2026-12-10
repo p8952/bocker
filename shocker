@@ -761,6 +761,32 @@ function _host_setpriv() {
   echo "$_HOST_SETPRIV"
 }
 
+# Give the container OUR setpriv rather than asking its image for one: bind it, its loader & its
+# libraries under /.shk, & run it through that loader (--library-path).  Bringing the loader is
+# what makes it libc-agnostic -- musl or glibc, any age, or no shell at all (distroless): the only
+# thing the image must do is hold a few bind mounts.  Nothing of ours stays after the run: the
+# mounts live in the container's own mount namespace.
+# Sets HVOLS (src:dst:ro …, for _run_ns to pass on) & SHK_HELPER (the argv to run it with).
+# Both empty if this host has no setpriv to lend -- then the image's own is used, as before.
+function _setpriv_helper() {
+  HVOLS=(); SHK_HELPER=''
+  local sp ld='' f b
+  sp=$(_host_setpriv); [[ -n "$sp" ]] || return 0
+  sp=$(realpath -- "$sp")
+  # (-u: musl lists its loader twice -- as the loader, & as what libc.musl points at)
+  local -a libs=(); mapfile -t libs < <(ldd "$sp" 2>/dev/null | grep -oE '/[^ ()]+' | sort -u)
+  HVOLS=("$sp:/.shk/setpriv:ro")
+  for f in ${libs[@]+"${libs[@]}"}; do
+    # (no spaces: _ns_script word-splits SHK_HELPER, & a volume is split on ':')
+    [[ -f "$f" && "$f" != *[[:space:]:]* ]] || continue
+    b=${f##*/}
+    HVOLS+=("$f:/.shk/$b:ro")
+    case "$b" in ld-*|ld64-*|ld.so.*) ld=/.shk/$b ;; esac
+  done
+  # no loader in ldd's output: a static setpriv (or no ldd) -- run it directly
+  SHK_HELPER="${ld:+$ld --library-path /.shk }/.shk/setpriv"
+}
+
 function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] [--upper-tmpfs=MiB] [--no-pivot] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [--tmpfs dst[:opts]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] [--cap-drop=LIST] [--cap-add=LIST] [--no-new-privs] <image_id | directory> [command]
   [[ "${SHOCKER_UPPER_TMPFS:-0}" =~ ^[0-9]+$ ]] || { echo "--upper-tmpfs=$SHOCKER_UPPER_TMPFS: want MiB" >&2; exit 1; }
   # --uidmap/--gidmap: already applied, when we re-exec'd rootless -- never silently ignored
@@ -1098,11 +1124,6 @@ _ns_script='
   # capability), & an image that needs one then breaks quietly.  So the caller asks for it.
   set -- env -i "$@"
   if [ -n "${_shk_caps:-}${_shk_nnp:-}" ]; then
-    _shk_sp=
-    for _shk_p in /usr/bin/setpriv /bin/setpriv /usr/sbin/setpriv /sbin/setpriv; do
-      { [ -L "$_shk_r$_shk_p" ] || [ -x "$_shk_r$_shk_p" ]; } && { _shk_sp=$_shk_p; break; }
-    done
-    [ -n "$_shk_sp" ] || { echo "error: --cap-drop/--cap-add/--no-new-privs need setpriv (util-linux) in the image" >&2; exit 1; }
     if [ -n "${_shk_nnp:-}" ]; then set -- --no-new-privs "$@"; fi
     if [ -n "${_shk_caps:-}" ]; then
       if [ -n "${_shk_clearih:-}" ]; then
@@ -1111,7 +1132,16 @@ _ns_script='
         set -- --bounding-set="$_shk_caps" "$@"   # (staged: _run_ns cleared those already)
       fi
     fi
-    set -- "$_shk_sp" "$@"
+    if [ -n "${_shk_helper:-}" ] && [ -x "$_shk_r/.shk/setpriv" ]; then
+      set -- $_shk_helper "$@"   # ours, bound above (unquoted: our own paths, & none has a space)
+    else
+      _shk_sp=
+      for _shk_p in /usr/bin/setpriv /bin/setpriv /usr/sbin/setpriv /sbin/setpriv; do
+        { [ -L "$_shk_r$_shk_p" ] || [ -x "$_shk_r$_shk_p" ]; } && { _shk_sp=$_shk_p; break; }
+      done
+      [ -n "$_shk_sp" ] || { echo "error: --cap-drop/--cap-add/--no-new-privs need setpriv (util-linux) in the image" >&2; exit 1; }
+      set -- "$_shk_sp" "$@"
+    fi
   fi
   if [ -n "${_shk_pivot:-}" ] && [ -n "$_shk_pr" ] && [ -n "$_shk_um" ]; then
     mkdir -p "$_shk_r/.shk-oldroot"
@@ -1177,6 +1207,15 @@ function _run_ns() { # <uuid> <root> <nvols> <workdir> [vol…] <cmd…>   (uses
       CAPS="${drop#,}"; clearih=''   # (stage 2: only these, by name -- & no inh/ambient "all")
     fi
   fi
+  # Stage 2 runs our own setpriv where we can lend one, so the image needs none.  (Where we
+  # can't, the staged names above are still what its own gets -- the two work together.)
+  local -a HVOLS=(); local SHK_HELPER=''
+  if [[ -n "$CAPS${NNP:-}" ]]; then
+    _setpriv_helper
+    if [[ ${#HVOLS[@]} -gt 0 ]]; then
+      set -- "${HVOLS[@]}" "$@"; nvols=$((nvols + ${#HVOLS[@]}))
+    fi
+  fi
   # --kill-child: if unshare gets killed, the container's pid 1 is killed too -- & w/ it,
   # everything in the container's pid namespace.  SIGKILL it: --fork blocks SIGINT & SIGTERM.
   # (a subshell, for _ns_env's exports -- _cg_exec execs, so it's unshare in ps, no extra bash)
@@ -1197,7 +1236,8 @@ function _run_ns() { # <uuid> <root> <nvols> <workdir> [vol…] <cmd…>   (uses
 function _ns_env() { # <nsroot> <nvols> <workdir> <nslo> <pivot> <clear inh&amb>  (CENV, TMPFS, CAPS, NNP)
   local i=0 kv
   # (${6-x}: unset means clear -- only a caller that staged the clear itself passes an empty one)
-  export _shk_caps="${CAPS:-}" _shk_nnp="${NNP:-}" _shk_clearih="${6-x}"
+  export _shk_caps="${CAPS:-}" _shk_nnp="${NNP:-}" _shk_clearih="${6-x}" \
+         _shk_helper="${SHK_HELPER:-}"
   # (--no-pivot: chroot, like before -- eg: to debug.  Like runc's & docker's --no-pivot.)
   export _shk_pivot="$5"; [[ -n "${SHOCKER_NO_PIVOT:-}" ]] && _shk_pivot=''
   for kv in ${TMPFS[@]+"${TMPFS[@]}"}; do i=$((i+1)); export "_shk_t_$i=$kv"; done

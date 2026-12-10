@@ -201,15 +201,26 @@ else
   echo "SKIPPED: caps: full set by default (no /proc in a container here)"
 fi
 out=$($S run --rm --net=none --cap-drop='sys admin' alpine true 2>&1); rc=$?
-check "--cap-drop: a space is a separator"     '[[ $rc != 0 && "$out" == *"unrecognized option"* ]]'
+# (whichever setpriv sees it first says so: ours up front, or the image's after the pivot)
+check "--cap-drop: a space is a separator"     '[[ $rc != 0 && ( "$out" == *"unrecognized option"* || "$out" == *"unknown capability"* ) ]]'
 for bad in 'foo;id' 'cap_$(id)' 'a-b'; do
   out=$($S run --rm --net=none --cap-drop="$bad" alpine true 2>&1); rc=$?
   check "--cap-drop '$bad': an error"          '[[ $rc != 0 && "$out" == *"not a capability name"* ]]'
   check "--cap-drop '$bad': nothing started"   '[[ $(containers) == 0 && $(locks) == 0 ]]'
 done
-# busybox has a setpriv, but without --bounding-set: it must fail loudly, never run unconfined
+# Where this host has a setpriv to lend, the container gets ours at /.shk & its own is irrelevant
+# (@see _setpriv_helper).  Where it hasn't, busybox's has no --bounding-set & the run must fail
+# loudly rather than go ahead unconfined.
+HOSTSP=''
+for p in ${SHOCKER_SETPRIV:-} /usr/bin/setpriv /bin/setpriv /usr/sbin/setpriv /sbin/setpriv; do
+  if [[ -x "$p" ]] && { "$p" --help 2>&1 || true; } | grep -q -- --bounding-set; then HOSTSP=$p; break; fi
+done
 out=$($S run --rm --net=none --cap-drop=ALL --cap-add=chown alpine true 2>&1); rc=$?
-check "caps: w/o util-linux setpriv, no run"   '[[ $rc != 0 && "$out" == *setpriv* ]]'
+if [[ -n "$HOSTSP" ]]; then
+  check "caps: busybox image, lent ours"       '[[ $rc == 0 ]]'
+else
+  check "caps: w/o util-linux setpriv, no run" '[[ $rc != 0 && "$out" == *setpriv* ]]'
+fi
 # an image w/ no setpriv at all: our own message, before anything runs
 mkdir -p "$T/nosp/bin" && cp /bin/busybox "$T/nosp/bin/sh" 2>/dev/null \
   || cp /bin/sh "$T/nosp/bin/sh" 2>/dev/null
@@ -222,25 +233,23 @@ out=$($S run --rm --net=none --no-new-privs "$T/nosp" /bin/sh -c true 2>&1); rc=
 check "--no-new-privs: alone, needs setpriv"   '[[ $rc != 0 && "$out" == *"need setpriv"* ]]'
 check "--no-new-privs: nothing started"        '[[ $(containers) == 0 && $(locks) == 0 ]]'
 
-# ---- --cap-drop=ALL in two stages (@see _run_ns) ----
-# Everything but shocker's own caps goes before the unshare, w/ the HOST setpriv; the image is
-# left a few ancient names to drop & never the word "all" -- so its setpriv may be any vintage.
-HOSTSP=''
-for p in ${SHOCKER_SETPRIV:-} /usr/bin/setpriv /bin/setpriv /usr/sbin/setpriv /sbin/setpriv; do
-  if [[ -x "$p" ]] && { "$p" --help 2>&1 || true; } | grep -q -- --bounding-set; then HOSTSP=$p; break; fi
-done
+# ---- the end state, read from inside the container ----
+# Where we lend a setpriv we can also ask it what the container ended up with -- the thing all of
+# the above is for, rather than inferring it from an error message.  (& this is an alpine image:
+# so it is also the proof that a lent setpriv runs there at all, through its own loader.)
 if [[ -n "$HOSTSP" ]]; then
-  # keeping exactly what shocker needs leaves stage 2 empty: alpine runs, w/ only busybox's setpriv
-  $S run --rm --net=none --cap-drop=ALL \
-    --cap-add=chown,dac_override,fowner,setpcap,net_admin,sys_chroot,sys_admin alpine true 2>/dev/null
-  check "staged: our own caps need no image setpriv" '[[ $? == 0 ]]'
-  # & anything else is left to the image by name -- busybox rejects it, & says what it got
-  out=$($S run --rm --net=none --cap-drop=ALL --cap-add=chown,kill alpine true 2>&1)
-  check "staged: the image is never given \"all\"" '[[ "$out" != *bounding-set=-all* ]]'
-  check "staged: it is given our caps by name"    '[[ "$out" == *-sys_admin,-sys_chroot,* ]]'
-  check "staged: & not one the caller kept"       '[[ "$out" != *-chown* ]]'
+  LDB=$(ldd "$HOSTSP" 2>/dev/null | grep -oE '/[^ ()]*/ld-[^ ()]*' | head -1)
+  if [[ -n "$LDB" ]]; then
+    out=$($S run --rm --net=none --cap-drop=ALL --cap-add=chown,kill alpine \
+            "/.shk/${LDB##*/}" --library-path /.shk /.shk/setpriv --dump 2>&1)
+    check "lent setpriv: bounding set is what was kept" '[[ "$out" == *"bounding set: chown,kill"* ]]'
+    check "lent setpriv: inheritable cleared"           '[[ "$out" == *"Inheritable capabilities: [none]"* ]]'
+    check "lent setpriv: ambient cleared"               '[[ "$out" == *"Ambient capabilities: [none]"* ]]'
+  else
+    echo "SKIPPED: lent setpriv dump (static host setpriv -- no loader to invoke it with)"
+  fi
 else
-  echo "SKIPPED: two-stage --cap-drop (no util-linux setpriv on this host)"
+  echo "SKIPPED: lent setpriv (no util-linux setpriv on this host to lend)"
 fi
 
 # NOTE: the positive cases -- that the container really comes out w/ only the capabilities asked
