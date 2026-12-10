@@ -1,5 +1,6 @@
 # shocker
-Docker implemented in around 1000 lines of bash ⚡️
+Docker implemented via ~1000 line bash script ⚡️
+
 
 Fork of bocker (github.com/p8952/bocker). updated & expanded for 2026.
 
@@ -134,6 +135,7 @@ Fri May 22 23:54:38 UTC 2026
 * Networking
 * Quota Support / CGroups
 * Data Volumes (`-v src[:dst][:ro|:rbind|:rbind,ro]`)
+* Capabilities (`--cap-drop` / `--cap-add` / `--no-new-privs`)
 
 † `shocker init` is a `docker import` equivalent — it promotes a local directory into a shocker image. For a proper build workflow, see [Building images](#building-images) below.
 
@@ -211,6 +213,29 @@ Fri May 22 23:54:38 UTC 2026
 - `run -v src:dst:rbind` — a recursive bind, like podman's: mounts under `src` come along too
   (a plain `bind` skips them; in rootless, `bind` fails if `src` has any).
   `:rbind,ro` makes only the top mount read-only: mounts under it stay as they were (eg: r/w)
+
+### Tenth pass: pivot_root & capabilities
+- **`pivot_root`, not `chroot`** — a container's root becomes the root of its own mount namespace &
+  the host fs is detached from it: a root process can't climb back out to the host, as it can from
+  a `chroot`.  Like runc, crun & podman.  Falls back to `chroot` where it can't (no `umount` in the
+  image, no `pivot_root` on the host, no mount namespace — eg: iSH); `--no-pivot` always uses one.
+  `shocker exec` now enters via the container's pid 1, so it works either way
+- **`run --cap-drop=LIST --cap-add=LIST`** — docker-style names, `ALL` included; off by default.
+  Sets the bounding, inheritable **and** ambient sets: a uid 0 `execve()` rebuilds permitted from
+  their union, so dropping only the bounding set is no drop at all
+- **the image needs no `setpriv` of its own** — shocker binds the host's in at `/.shk`, w/ its
+  loader & libraries, & runs it through that loader: a glibc `setpriv` works in a musl, EOL or
+  distroless image.  The drop is staged too, so that `setpriv` is never asked for `all` — which an
+  older `libcap-ng` refuses
+- **`run --no-new-privs`** — `PR_SET_NO_NEW_PRIVS`: no later `execve()` gains privilege from a
+  setuid bit or a file capability.  Deliberately not implied by `--cap-drop`
+- **`run --tmpfs /dst[:opts]`** — a fresh tmpfs, like docker's; & `--rm` overlays put their upper
+  dir on a tmpfs where `volatile` isn't available (`--upper-tmpfs=0` for always-on-disk)
+- **`run --uidmap` / `--gidmap`** (like podman's) — map more than the single id into a rootless
+  container.  Needs util-linux `unshare` 2.40+ & `newuidmap`/`newgidmap`
+- errors go to stderr, so they can't corrupt a command's stdout
+- `tests/rootless.sh` covers the capability sets end to end — bounding, inheritable & ambient, w/ a
+  lent `setpriv` & without one
 
 ### Things that still require the same host setup as bocker
 Only when run as root w/ `--net=bridge` (the default as root):
@@ -303,13 +328,31 @@ namespace's whole capability set.  That is more than most workloads need.  With 
 can `mount -o remount,rw` its own `-v src:dst:ro` volume & write to it; with `CAP_SYS_CHROOT`, on
 a `--no-pivot` run, it can climb back out of the `chroot`.
 
-What shocker sets is the capability **bounding** set, via the image's `setpriv` (util-linux), as
-the last thing before the container's command -- & the run fails if the image has no `setpriv`,
-rather than running unconfined.  (It has to be util-linux's: busybox's `setpriv`, eg: in alpine,
-has no `--bounding-set`, & says so.)  The bounding set is the one that sticks: `execve()` recomputes a
-process' permitted set as `F(permitted) & bounding`, & for a uid 0 process exec-ing an ordinary
-binary `F(permitted)` is everything -- so trimming a process' own sets instead gives it all back
-at its next `exec`.
+What shocker sets is the capability **bounding**, **inheritable** & **ambient** sets, as the last
+thing before the container's command.  All three, because a uid 0 `execve()` rebuilds the new
+permitted set from their union -- trim the bounding set alone & an inheritable or ambient
+capability walks straight back into permitted at the next `exec`, which is no drop at all.
+
+Setting them is a `prctl()`, so it takes a binary, & after the `pivot_root` the only binaries in
+reach are the image's.  So shocker binds *its own* in first, at `/.shk`: the host's `setpriv`
+(util-linux), its loader & its libraries, run through that loader (`--library-path`).  Carrying the
+loader is what makes it libc-agnostic -- a glibc `setpriv` runs in a musl image, an EOL one, or a
+distroless one w/ no shell at all.  Nothing of it outlives the run: those binds live in the
+container's own mount namespace.  The drop is also staged -- shocker trims its own set down first,
+so the lent `setpriv` is only ever asked for a short list of long-standing capability names, never
+`all`, which an older `libcap-ng` refuses.
+
+Where the host has no util-linux `setpriv` to lend, shocker falls back to the image's own, & fails
+the run rather than running unconfined if there is none there either.  (It has to be util-linux's:
+busybox's `setpriv`, eg: in alpine, has no `--bounding-set`, & says so.
+(`apk add setpriv` in your image to fix if you hit this))
+
+**`--no-new-privs`** (rootless or not): `PR_SET_NO_NEW_PRIVS`, so no later `execve()` can gain
+privilege -- from a setuid/setgid bit, or a file capability.  Deliberately *not* implied by
+`--cap-drop`: an image that really does rely on a setuid binary should break loudly when you ask
+for this, rather than quietly when you asked for something else.  Worth knowing that it is
+inherited by children & can never be unset, so neither the container nor you can hand it back for
+one child of the run that turns out to need a setuid binary.
 
 Two things worth knowing:
 - A container can get the full bounding set back in a **nested** user namespace (`unshare -U`),
