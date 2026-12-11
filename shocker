@@ -1061,7 +1061,8 @@ _ns_script='
       | tr , "\n" | grep -xE "nodev|nosuid|noexec" | paste -sd, -)
     mount -o "remount,bind,ro${_shk_f:+,$_shk_f}" "$1" "$2"
   }
-  _shk_r=$_shk_nsroot
+  # (absolute: a plain-dir run may give eg: ./alp, & the pivot_root try below does cd-s)
+  _shk_r=$(cd "$_shk_nsroot" && pwd -P) || exit 1
   # pivot_root (below) needs the new root to be a mount (eg: a plain dir or btrfs one is not):
   # bind it onto itself, before any mounts in it
   if [ -n "${_shk_pivot:-}" ]; then mount --bind "$_shk_r" "$_shk_r" 2>/dev/null || _shk_pivot=; fi
@@ -1162,8 +1163,9 @@ _ns_script='
   fi
   if [ -n "${_shk_pivot:-}" ] && [ -n "$_shk_pr" ] && [ -n "$_shk_um" ]; then
     mkdir -p "$_shk_r/.shk-oldroot"
-    if cd "$_shk_r" && "$_shk_pr" . .shk-oldroot 2>/dev/null; then
-      cd /
+    # (iSH-AOK: pivot_root "succeeds" but does nothing -- we are still in the host root, w/ no
+    # /.shk-oldroot.  So check we landed in the container root before going on.)
+    if cd "$_shk_r" && "$_shk_pr" . .shk-oldroot 2>/dev/null && cd / && [ -d /.shk-oldroot ]; then
       # (never run w/ the host fs still there)
       "$_shk_um" -l /.shk-oldroot || { echo "error: could not detach the host fs" >&2; exit 1; }
       rmdir /.shk-oldroot 2>/dev/null
