@@ -1,0 +1,1315 @@
+#!/usr/bin/env bash
+# shocker - docker implemented via ~1000 line bash script ⚡️
+# Fork of bocker (github.com/p8952/bocker).  Updated for 2026.
+#   - Docker Registry v2 API (v1 was shut down in 2023)
+#   - cgroups v2 support with v1 fallback
+#   - Improved UUID space & MAC address generation
+#   - More robust container PID lookup
+
+set -o errexit -o nounset -o pipefail; shopt -s nullglob
+
+shocker_root="${SHOCKER_ROOT:-/var/shocker}"
+# cgroups v1 legacy controllers (used only if cgroupsv2 is absent)
+cgroups_v1='cpu,cpuacct,memory'
+
+ORIG_ARGS=("$@")
+[[ $# -gt 0 ]] && while [ "${1:0:2}" == '--' ]; do
+  OPTION=${1:2}
+  KEY=$(echo "${OPTION/=*/}" | tr a-z- A-Z_) # eg: --dest=x => SHOCKER_DEST=x
+  [[ $OPTION =~ = ]] && declare "SHOCKER_${KEY}=${OPTION#*=}" \
+                     || declare "SHOCKER_${KEY}=x"
+  shift
+done
+
+# Rootless: when not real root, re-exec inside a new user + mount namespace where we *are* root
+# (our uid => 0).  Enough for overlay, bind mounts, chroot & pid/ipc/uts namespaces.  Not for:
+# cgroups (no limits), bridge networking (only --net=host|none), or image files owned by anyone
+# but root (pull flattens ownership).  Container mounts live & die w/ this process.
+# Images default to /var/shocker-rootless, made once by root for the one user who runs shocker
+# (or set SHOCKER_ROOT; must not be on overlayfs or NFS).
+# A pull to a plain dir (SHOCKER_DEST, eg: the `pull` script) uses no image store -- & if user
+# namespaces are off, just unpacks as us (files we can't make, eg: device nodes, are skipped).
+# (only for real commands -- `help`, no args, or a typo just print the help screen, below)
+
+# The util-linux unshare to use: SHOCKER_UNSHARE=/path/to/unshare, eg: a newer one than the
+# distro's (--uidmap/--gidmap need 2.40+; ubuntu focal has 2.34)
+UNSHARE="${SHOCKER_UNSHARE:-unshare}"
+
+# Likewise the util-linux setpriv to lend a container for --cap-drop/--cap-add/--no-new-privs:
+# SHOCKER_SETPRIV=/path/to/setpriv.  Else the usual bin & sbin paths, first one w/ --bounding-set
+# (busybox's hasn't).  @see _host_setpriv & _setpriv_helper
+
+# run --uidmap / --gidmap  container_id:host_id:count  (repeatable) -- like podman, except host_id
+# is the real host id (podman rootless: an offset into your /etc/subuid range).  Only for rootless
+# runs: they map the user namespace we re-exec in (below), instead of just root => us.  So they're
+# read from run's flags here, before the re-exec.  Only one given?  The other is the same (podman).
+# Each host id must be ours or in our /etc/subuid (/etc/subgid) range: newuidmap (newgidmap) checks.
+# Container id 0 must be mapped: shocker itself runs as root inside.
+function _userns_maps() { # <run's args…> -- sets UIDMAP, GIDMAP & USERNS_MAP (all of them, as given)
+  UIDMAP=() GIDMAP=()
+  while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+      --uidmap) UIDMAP+=("${2:-}"); shift ;;
+      --gidmap) GIDMAP+=("${2:-}"); shift ;;
+      --uidmap=*) UIDMAP+=("${1#*=}") ;;
+      --gidmap=*) GIDMAP+=("${1#*=}") ;;
+      -v|-e|--mount|--tmpfs) shift ;;  # (flags w/ a separate value)
+    esac
+    shift
+  done
+  USERNS_MAP="${UIDMAP[*]-}/${GIDMAP[*]-}"
+}
+function _userns_map_args() { # sets MAP_ARGS: $UNSHARE's args for UIDMAP & GIDMAP.  Exits if bad.
+  local m v
+  [[ ${#UIDMAP[@]} -gt 0 ]] || UIDMAP=("${GIDMAP[@]}")
+  [[ ${#GIDMAP[@]} -gt 0 ]] || GIDMAP=("${UIDMAP[@]}")
+  for m in "${UIDMAP[@]}" "${GIDMAP[@]}"; do
+    [[ "$m" =~ ^[0-9]+:[0-9]+:[1-9][0-9]*$ ]] \
+      || { echo "--uidmap/--gidmap $m: want container_id:host_id:count" >&2; exit 1; }
+  done
+  for m in UIDMAP GIDMAP; do
+    v="$m[@]"
+    printf '%s\n' "${!v}" | grep -q '^0:' \
+      || { echo "--${m,,}: must map container id 0 (shocker runs as root inside)" >&2; exit 1; }
+  done
+  # (2.40+: several ranges, & inner:outer:count -- 2.38 & 2.39 took outer,inner,count)
+  v=$("$UNSHARE" --version 2>/dev/null | grep util-linux | grep -oE '[0-9]+\.[0-9]+' | head -1) || true
+  [[ -n "$v" ]] && (( ${v%.*} > 2 || ${v#*.} >= 40 )) || { echo "--uidmap/--gidmap: need util-linux" \
+    "unshare 2.40+ (have: $UNSHARE ${v:-?}) -- set SHOCKER_UNSHARE to one" >&2; exit 1; }
+  MAP_ARGS=(--user)
+  for m in "${UIDMAP[@]}"; do MAP_ARGS+=(--map-users="$m");  done
+  for m in "${GIDMAP[@]}"; do MAP_ARGS+=(--map-groups="$m"); done
+}
+
+if [[ $(id -u) != 0 && "${1:-}" =~ ^(pull|init|rm|prune|images|ps|exec|logs|commit|run)$ ]] \
+  && { [[ -z "${SHOCKER_DEST:-}" ]] || "$UNSHARE" --map-root-user true 2>/dev/null; }; then
+  export SHOCKER_ROOTLESS=x
+  MAP_ARGS=(--map-root-user)
+  if [[ "$1" == run ]]; then
+    _userns_maps "${@:2}"
+    # (& tells shocker_run, after the re-exec, these are already applied)
+    export SHOCKER_USERNS_MAP="$USERNS_MAP"
+    [[ "$USERNS_MAP" == / ]] || _userns_map_args
+  fi
+  if [[ -z "${SHOCKER_DEST:-}" ]]; then
+    export SHOCKER_ROOT="${SHOCKER_ROOT:-/var/shocker-rootless}"
+    mkdir -p "$SHOCKER_ROOT" 2>/dev/null || true; [[ -w "$SHOCKER_ROOT" ]] || {
+      echo "rootless: can't write $SHOCKER_ROOT -- as root: install -d -o $(id -un) -m700 $SHOCKER_ROOT" \
+        "(or set SHOCKER_ROOT)" >&2; exit 1; }
+  fi
+  # Memory limit w/o root: run in a systemd user scope, a cgroup our user's systemd manager owns
+  # (needs a user manager -- an ssh login session, or `loginctl enable-linger $USER`).
+  # OOMPolicy=continue: like docker --memory, the kernel kills the biggest process (eg: ffmpeg),
+  # not the whole scope -- so we survive to clean up.  No systemd user manager?  No limit.
+  # MemorySwapMax: also like docker (w/o --memory-swap), up to as much swap as memory.
+  scope=()
+  if [[ "${1:-}" == run && -n "${SHOCKER_MEM_LIMIT:-}" ]] && command -v systemd-run >/dev/null; then
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    if systemd-run --user --scope -q true 2>/dev/null; then
+      scope=(systemd-run --user --scope -q -p MemoryMax="${SHOCKER_MEM_LIMIT}M"
+        -p MemorySwapMax="${SHOCKER_MEM_LIMIT}M" -p OOMPolicy=continue --)
+    else
+      echo "rootless: no systemd user manager -- memory limit ${SHOCKER_MEM_LIMIT}M NOT enforced" >&2
+    fi
+  fi
+  # re-run ourselves: our file -- or, run as `bash -c "$(curl …)"` (eg: the `pull` script), there's
+  # no file ($0 is just a name), so the same source again
+  self=("$0"); [[ -n "${BASH_EXECUTION_STRING:-}" ]] && self=(bash -c "$BASH_EXECUTION_STRING" "$0")
+  exec ${scope[@]+"${scope[@]}"} "$UNSHARE" "${MAP_ARGS[@]}" --mount --propagation private -- \
+    "${self[@]}" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+fi
+ROOTLESS=0; [[ -n "${SHOCKER_ROOTLESS:-}" ]] && ROOTLESS=1
+
+# Copy-on-write backend: btrfs subvolumes & snapshots when $shocker_root is btrfs, else overlayfs
+# (eg: btrfs kernel module unavailable).  --fs=btrfs or --fs=overlay forces one.
+if [[ -z "${SHOCKER_FS:-}" ]]; then
+  [[ "$(stat -f -c %T "$shocker_root" 2>/dev/null)" == btrfs ]] && SHOCKER_FS=btrfs || SHOCKER_FS=overlay
+fi
+
+# --debug: trace each command, prefixed w/ wall clock (μs) & line number (spot slow/stuck steps)
+[[ -n "${SHOCKER_DEBUG:-}" ]] && { PS4='+ ${EPOCHREALTIME:-${SECONDS}} ${LINENO}: '; set -x; }
+
+# util-linux unshare --kill-child: killing a container's unshare kills its whole pid namespace
+# (busybox unshare lacks it)
+KILL_CHILD=(); "$UNSHARE" --help 2>&1 | grep -q -- --kill-child && KILL_CHILD=(--kill-child)
+
+# Detect cgroup version (0 = unavailable, e.g. nested container without /sys mounted)
+CGROUP_VERSION=0
+if [[ $ROOTLESS -eq 1 ]]; then
+  :  # (no cgroup delegation to us)
+elif [[ -f /sys/fs/cgroup/cgroup.controllers ]]; then
+  CGROUP_VERSION=2
+elif command -v cgcreate &>/dev/null; then
+  CGROUP_VERSION=1
+fi
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+function _uuid() {
+  # 5-digit hex suffix → 1,048,576 possible values vs bocker's 252
+  printf '%05x' "$((RANDOM * RANDOM % 0xFFFFF))"
+}
+
+function btrfs_check() {
+  # SHOCKER_DEST bypasses btrfs entirely — pull unpacks straight into a plain directory
+  [[ -n "${SHOCKER_DEST:-}" ]] && return
+  if [[ $SHOCKER_FS == overlay ]]; then
+    mkdir -p "$shocker_root"
+    # overlay can't stack on overlayfs (eg: inside a container) & NFS lacks what it needs
+    case "$(stat -f -c %T "$shocker_root" 2>/dev/null)" in
+      overlayfs|nfs*) echo "$shocker_root is on $(stat -f -c %T "$shocker_root") -- can't hold overlay" \
+                        "containers.  Set SHOCKER_ROOT to a dir on eg: ext4, xfs or tmpfs." >&2; exit 1 ;;
+    esac
+    return
+  fi
+  # Ensure the btrfs root exists (user must have a btrfs filesystem mounted here)
+  if [[ ! -d "$shocker_root" ]]; then
+    echo "mount a btrfs filesystem at $shocker_root first - see README.md for suggestion" >&2
+    exit 1
+  fi
+}
+
+function shocker_check() {
+  if [[ $SHOCKER_FS == btrfs ]]; then
+    btrfs subvolume list "$shocker_root" | grep -qw "$1" && echo 0 || echo 1
+  else
+    # only our ids: never eg: `..`, which would make `rm ..` delete the store's parent dir
+    [[ "$1" =~ ^(img|ps)-[0-9a-f]+$ && -d "$shocker_root/$1" ]] && echo 0 || echo 1
+  fi
+}
+
+# OCI whiteouts: a layer deletes what earlier layers made w/ empty marker files --
+#   dir/.wh.NAME       => dir/NAME is gone
+#   dir/.wh..wh..opq   => dir is "opaque": all of dir's contents from earlier layers are gone
+#                         (this layer's own contents of dir stay)
+# Called after extracting each layer (on top of the earlier ones), w/ that layer's paths.
+# (eg: a later `pip install numpy==1.x` layer removing an earlier layer's numpy 2.x)
+function _whiteouts() { # <root> <file: the layer's extracted paths, one per line>
+  grep -q '\.wh\.' "$2" || return 0   # (most layers have none)
+  local root p d name real
+  root="$(realpath -- "$1")"
+  local -A keep=()   # (opaque dirs only) this layer's paths & their parent dirs
+  if grep -q '/\.wh\.\.wh\.\.opq$\|^\.wh\.\.wh\.\.opq$' "$2"; then
+    while IFS= read -r p; do
+      p="${p#./}"; p="${p%/}"
+      while [[ -n "$p" ]]; do
+        [[ -n "${keep[$p]:-}" ]] && break
+        keep[$p]=1
+        [[ "$p" == */* ]] && p="${p%/*}" || p=''
+      done
+    done < "$2"
+  fi
+  while IFS= read -r p; do
+    p="${p#./}"; p="${p%/}"
+    name="${p##*/}"
+    [[ "$p" == */* ]] && d="${p%/*}" || d=''
+    # never follow a symlink out of the image: the marker's dir must really be in <root>
+    real="$(realpath -- "$root/$d" 2>/dev/null)" || continue
+    if [[ "$real" != "$root" && "$real" != "$root"/* ]]; then
+      echo "Ignoring whiteout $p (outside the image)" >&2
+      continue
+    fi
+    if [[ "$name" == .wh..wh..opq ]]; then
+      _whiteout_opaque "$real" "$d"
+    else
+      rm -rf -- "${real:?}/${name#.wh.}"
+    fi
+    rm -f -- "$real/$name"
+  done < <(sed 's|/$||' "$2" | grep '\(^\|/\)\.wh\.[^/]*$')
+}
+function _whiteout_opaque() { # <real dir> <its path in the image> -- uses caller's `keep`
+  local e rel
+  for e in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [[ -e "$e" || -L "$e" ]] || continue
+    rel="$2/${e##*/}"; rel="${rel#/}"
+    if [[ -z "${keep[$rel]:-}" ]]; then
+      rm -rf -- "$e"
+    elif [[ -d "$e" && ! -L "$e" ]]; then
+      _whiteout_opaque "$e" "$rel"   # (a dir this layer has too: prune earlier layers' files in it)
+    fi
+  done
+}
+
+function _subvol_create() { # <dir>
+  if [[ $SHOCKER_FS == btrfs ]]; then
+    btrfs subvolume create "$1" > /dev/null
+  else
+    mkdir "$1"
+  fi
+}
+
+function _snapshot() { # <src> <dst> -- copy-on-write <dst> from <src>
+  if [[ $SHOCKER_FS == btrfs ]]; then
+    btrfs subvolume snapshot "$1" "$2" > /dev/null
+  elif [[ "$(basename "$2")" == ps-* ]]; then
+    # container: overlay w/ the image as read-only lower layer; its writes land in upper
+    local ovl="$shocker_root/.overlay/$(basename "$2")"
+    mkdir -p "$ovl/upper" "$ovl/work" "$2"
+    echo "$1" > "$ovl/lower"  # (for _ps_mount)
+    _ps_mount "$(basename "$2")"
+  else
+    # image (eg: commit): plain dir, so it can be a lower layer itself
+    mkdir "$2" && cp -a --reflink=auto "$1"/. "$2"
+  fi
+}
+
+OVL_VOLATILE=0  # (shocker_run sets it, for --rm containers)
+function _ps_mount() { # <container_id> -- ensure an overlay container's root is mounted
+  # A container kept after its run (no --rm) loses its overlay mount when the mount namespace it
+  # was made in ends: right away when rootless, else at reboot.  Its files all live in upper/.
+  local ovl="$shocker_root/.overlay/$1"
+  [[ $SHOCKER_FS == overlay && -f "$ovl/lower" ]] || return 0
+  mountpoint -q "$shocker_root/$1" && return
+  local opts="lowerdir=$(< "$ovl/lower"),upperdir=$ovl/upper,workdir=$ovl/work"
+  # volatile (like podman w/ --rm): no syncs to upper/.  Else the last umount of the overlay syncs
+  # the *whole* host fs under it -- eg: minutes, for a just-made multi-GB file on the same disk
+  # (& the -v volumes, eg: /item, aren't in upper/ anyway).  After a crash, overlay won't mount a
+  # volatile upper/ again -- fine for --rm, whose upper/ is just removed.  (kernel 5.10+)
+  # No volatile?  Then (--rm only) upper/ & work/ go on a tmpfs, whose sync is a no-op: the
+  # container's writes outside its volumes are in RAM, up to SHOCKER_UPPER_TMPFS MiB.
+  # --upper-tmpfs=MiB: always so (even w/ volatile) & that size.  --upper-tmpfs=0: never.
+  if [[ $OVL_VOLATILE -eq 1 ]]; then
+    local mib="${SHOCKER_UPPER_TMPFS:-}"
+    [[ -z "$mib" ]] && mount -t overlay overlay -o "$opts,volatile" "$shocker_root/$1" 2>/dev/null \
+      && return
+    if [[ "${mib:-1024}" != 0 ]]; then
+      mkdir -p "$ovl/mem"
+      mount -t tmpfs -o "size=${mib:-1024}m,mode=755" tmpfs "$ovl/mem"
+      mkdir "$ovl/mem/upper" "$ovl/mem/work"
+      opts="lowerdir=$(< "$ovl/lower"),upperdir=$ovl/mem/upper,workdir=$ovl/mem/work"
+    fi
+  fi
+  mount -t overlay overlay -o "$opts" "$shocker_root/$1"
+}
+
+function _umount_under() { # <dir> -- lazily unmount every mount at or below <dir>, deepest first
+  local dir; dir="$(realpath "$1")"
+  awk -v d="$dir" '$2 == d || index($2, d "/") == 1 {print $2}' /proc/mounts \
+    | sort -r | xargs -r -n1 umount -l 2>/dev/null || true
+}
+
+function _rm_tree() { # <path>... -- rm -rf, but never into another filesystem (a leaked mount)
+  # busybox's rm has no --one-file-system -- & rejects it even for a missing path
+  if rm -rf --one-file-system -- /nonexistent-shocker-probe 2>/dev/null; then
+    rm -rf --one-file-system -- "$@"
+  else
+    local p
+    for p in "$@"; do
+      [[ -e "$p" || -L "$p" ]] && find "$p" -xdev -depth -delete
+    done
+  fi
+  return 0
+}
+
+function _subvol_delete() { # <dir>
+  # never delete through a mount (eg: a leaked /dev or -v volume would delete the host's files)
+  _umount_under "$1"
+  if [[ $SHOCKER_FS == btrfs ]]; then
+    btrfs subvolume delete "$1" > /dev/null
+  else
+    # (& its upper's tmpfs, if any -- after the overlay on it)
+    [[ -d "$shocker_root/.overlay/$(basename "$1")" ]] && _umount_under "$shocker_root/.overlay/$(basename "$1")"
+    _rm_tree "$1" "$shocker_root/.overlay/$(basename "$1")"
+  fi
+}
+
+function _cg_create() { # <id>
+  local id=$1
+  if [[ $CGROUP_VERSION -eq 2 ]]; then
+    mkdir -p /sys/fs/cgroup/"$id"
+    echo "+cpu +memory" >> /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+  elif [[ $CGROUP_VERSION -eq 1 ]]; then
+    cgcreate -g "$cgroups_v1:/$id"
+  fi
+}
+
+function _cg_set() { # <id>
+  local id=$1
+  : "${SHOCKER_CPU_SHARE:=1024}"
+  : "${SHOCKER_MEM_LIMIT:=512}" # MiB
+  if [[ $CGROUP_VERSION -eq 2 ]]; then
+    # cgroupsv2: cpu.weight 1-10000 (roughly maps from v1 shares 2-262144)
+    local weight=$(( SHOCKER_CPU_SHARE * 10000 / 262144 ))
+    [[ $weight -lt 1 ]] && weight=1
+    echo "$weight"                          > /sys/fs/cgroup/"$id"/cpu.weight
+    echo "$((SHOCKER_MEM_LIMIT * 1048576))" > /sys/fs/cgroup/"$id"/memory.max
+    # like docker (w/o --memory-swap): up to as much swap as memory  (no swap accounting?  skip)
+    echo "$((SHOCKER_MEM_LIMIT * 1048576))" > /sys/fs/cgroup/"$id"/memory.swap.max 2>/dev/null || true
+  elif [[ $CGROUP_VERSION -eq 1 ]]; then
+    cgset -r cpu.shares="$SHOCKER_CPU_SHARE"                          "$id"
+    cgset -r memory.limit_in_bytes="$((SHOCKER_MEM_LIMIT * 1048576))" "$id"
+  fi
+}
+
+function _cg_exec() { # <id> <cmd…>   -- execs: call it in a subshell
+  local id=$1; shift
+  if [[ $CGROUP_VERSION -eq 2 ]]; then
+    # Write shell PID into cgroup, then exec (cgexec not available for v2)
+    # $1=cgroup.procs path, ${@:2}=actual command — exec preserves all quoting
+    local cgroot=/sys/fs/cgroup/"$id"
+    exec bash -c 'echo $$ > "$1" && exec "${@:2}"' -- "${cgroot}/cgroup.procs" "$@"
+  elif [[ $CGROUP_VERSION -eq 1 ]]; then
+    exec cgexec -g "$cgroups_v1:$id" "$@"
+  else
+    exec "$@"
+  fi
+}
+
+function _cg_delete() { # <id>
+  local id=$1
+  if [[ $CGROUP_VERSION -eq 2 ]]; then
+    rmdir /sys/fs/cgroup/"$id" 2>/dev/null || true
+  elif [[ $CGROUP_VERSION -eq 1 ]]; then
+    cgdelete -g "$cgroups_v1:/$id" 2>/dev/null || true
+  fi
+}
+
+# ── commands ─────────────────────────────────────────────────────────────────
+
+function shocker_init() { #HELP Create an image from a directory:\nSHOCKER init <directory>
+  local uuid="img-$(_uuid)"
+  if [[ -d "$1" ]]; then
+    [[ "$(shocker_check "$uuid")" == 0 ]] && shocker_run "$@"
+    _subvol_create "$shocker_root/$uuid"
+    cp -rf --reflink=auto "$1"/* "$shocker_root/$uuid" > /dev/null
+    mkdir -p "$shocker_root/$uuid/shocker"
+    [[ ! -f "$shocker_root/$uuid/shocker/source" ]] && echo "$1" > "$shocker_root/$uuid/shocker/source"
+    echo "Created: $uuid"
+  else
+    echo "No directory named '$1' exists" >&2 && exit 1
+  fi
+}
+
+function shocker_pull() { #HELP Pull an image from Docker Hub (v2 API):\nSHOCKER pull <name[:tag]>
+  # SHOCKER_REGISTRY=host:port  — pull-through mirror or private registry.
+  # SHOCKER_REGISTRY_USER / SHOCKER_REGISTRY_PASS — credentials when the registry
+  #   issues a Bearer auth challenge (e.g. registry.example.com via git.example.com JWT).
+  # HTTP is assumed for non-443 ports (or say: https://host:port); Docker Hub is used when
+  # SHOCKER_REGISTRY is unset.
+  local name tag
+  if [[ "$1" == *:* ]]; then
+    name="${1%%:*}" tag="${1##*:}"
+  else
+    name="$1" tag="${2:-latest}"
+  fi
+  local display="${name}:${tag}"
+  # Resolve official images (e.g. "alpine") to library/alpine
+  [[ "$name" != */* ]] && name="library/$name"
+
+  # One pull of an image at a time.  Another pull of it is running?
+  # Use the image we have, if any -- else wait for that pull (then we're up to date).
+  # The kernel drops a lock when its pull exits, however it dies: a dead pull never blocks.
+  local pulls="$shocker_root/.pull" pull_fd img_fd cur
+  if [[ -z "${SHOCKER_DEST:-}" ]]; then
+    mkdir -p "$pulls"
+    exec {pull_fd}> "$pulls/${display//\//+}"
+    if ! flock -n "$pull_fd"; then
+      # (/dev/null: w/ nullglob & no images, grep would read stdin)
+      cur="$(grep -lx "$display" /dev/null "$shocker_root"/img-*/shocker/source 2>/dev/null \
+        | tail -1)" || true
+      if [[ -n "$cur" ]]; then
+        cur="${cur%/shocker/source}"
+        echo "Pull of $display in progress elsewhere -- using ${cur##*/} for now"
+        return 0
+      fi
+      echo "Waiting for another pull of $display…"
+      flock "$pull_fd"
+    fi
+  fi
+
+  local registry token='' realm='' svc='' auth_at=0
+  local -a auth_hdr=()   # populated only when using Docker Hub token auth
+
+  # (Re)fetch a bearer token into `auth_hdr` (no-op for registries w/o auth).  Tokens are
+  # short-lived (gitlab's default: 5 minutes), so big images re-auth between layers -- see `_reauth`.
+  _auth() {
+    auth_at=$SECONDS
+    if [[ -n "${SHOCKER_REGISTRY:-}" ]]; then
+      [[ -z "$realm" ]] && return 0
+      local -a cred_args=()
+      [[ -n "${SHOCKER_REGISTRY_USER:-}" ]] \
+        && cred_args=(-u "${SHOCKER_REGISTRY_USER}:${SHOCKER_REGISTRY_PASS:-}")
+      token="$(curl -fsSL ${cred_args[@]+"${cred_args[@]}"} \
+        "${realm}?service=${svc}&scope=repository:${name}:pull" \
+        | jq -r '.token // .access_token // empty' 2>/dev/null || true)"
+      [[ -n "$token" ]] && auth_hdr=(-H "Authorization: Bearer $token")
+    else
+      token="$(curl -fsSL \
+        "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${name}:pull" \
+        | grep -o '"token":"[^"]*"' | cut -d'"' -f4)"
+      [[ -z "$token" ]] && echo "Failed to authenticate for '$name'" >&2 && exit 1
+      auth_hdr=(-H "Authorization: Bearer $token")
+    fi
+    return 0
+  }
+  # New token if the current one is over a minute old (cheap: ~1 request/minute of pulling)
+  _reauth() { (( SECONDS - auth_at < 60 )) || _auth; }
+
+  if [[ -n "${SHOCKER_REGISTRY:-}" ]]; then
+    # Mirror or private registry: HTTP for non-443 ports, HTTPS otherwise -- unless it says which,
+    # eg: https://nexus.example.org:48080
+    local scheme='https'
+    local port="${SHOCKER_REGISTRY##*:}"
+    [[ "$SHOCKER_REGISTRY" == *:* && "$port" != "443" ]] && scheme='http'
+    registry="${scheme}://${SHOCKER_REGISTRY}/v2"
+    [[ "$SHOCKER_REGISTRY" =~ ^https?:// ]] && registry="${SHOCKER_REGISTRY%/}/v2"
+    # Probe for auth challenge (registry.example.com, self-hosted gitlabs might use Bearer JWT auth)
+    local www_auth
+    www_auth="$(curl -sI "$registry/$name/manifests/$tag" 2>/dev/null \
+      | grep -i '^www-authenticate:' | head -1 || true)"
+    if [[ -n "$www_auth" ]]; then
+      realm="$(echo "$www_auth" | grep -o 'realm="[^"]*"' | cut -d'"' -f2)"
+      svc="$(echo  "$www_auth" | grep -o 'service="[^"]*"' | cut -d'"' -f2)"
+    fi
+  else
+    # Docker Hub: obtain a bearer token first
+    registry='https://registry-1.docker.io/v2'
+  fi
+  _auth
+
+  local arch; arch="$(uname -m)"
+  # Normalise arch to OCI/Docker naming
+  case "$arch" in
+    x86_64)  arch='amd64' ;;
+    aarch64) arch='arm64' ;;
+    armv7l)  arch='arm'   ;;
+    i?86)    arch='386'   ;; # eg: iSH on iOS
+  esac
+
+  local -a accept=(
+    -H 'Accept: application/vnd.docker.distribution.manifest.list.v2+json'
+    -H 'Accept: application/vnd.oci.image.index.v1+json'
+    -H 'Accept: application/vnd.docker.distribution.manifest.v2+json'
+    -H 'Accept: application/vnd.oci.image.manifest.v1+json'
+  )
+  # The tag's current digest, via HEAD: cheap (& doesn't count against Docker Hub pull limits).
+  # Same as the image we already have?  Then just mark it fresh (`source`'s mtime = last pull).
+  local digest_now='' have=''
+  digest_now="$(curl -fsSI ${auth_hdr[@]+"${auth_hdr[@]}"} "${accept[@]}" \
+    "$registry/$name/manifests/$tag" 2>/dev/null | tr -d '\r' \
+    | awk 'tolower($1) == "docker-content-digest:" { d = $2 } END { print d }')" || true
+  if [[ -n "$digest_now" && -z "${SHOCKER_DEST:-}" ]]; then
+    # (/dev/null: w/ nullglob & no images, grep would read stdin)
+    have="$(grep -lx "$display" /dev/null "$shocker_root"/img-*/shocker/source 2>/dev/null \
+      | tail -1)" || true
+    if [[ -n "$have" && "$(cat "${have%/source}/digest" 2>/dev/null)" == "$digest_now" ]]; then
+      touch "$have"
+      have="${have%/shocker/source}"
+      echo "Up to date: ${have##*/}"
+      return 0
+    fi
+  fi
+
+  # Fetch manifest — may be a manifest list (multi-arch index) or a single manifest
+  local manifest
+  manifest="$(curl -fsSL ${auth_hdr[@]+"${auth_hdr[@]}"} "${accept[@]}" \
+    "$registry/$name/manifests/$tag")"
+  # Detect manifest list / OCI image index by the presence of a top-level "manifests" array
+  # (don't grep mediaType — the inner per-manifest entries appear first and fool head -1)
+  local is_index
+  is_index="$(echo "$manifest" | jq -r 'has("manifests")' 2>/dev/null)"
+
+  # If we got a manifest list / image index, resolve to the right platform manifest
+  if [[ "$is_index" == "true" ]]; then
+    # Find the digest for our platform (match arch, prefer linux os)
+    local target_digest
+    target_digest="$(echo "$manifest" | jq -r --arg arch "$arch" '[.manifests[]
+      | select(.platform.architecture == $arch and (.platform.os // "linux") == "linux")][0].digest
+      // empty' 2>/dev/null)"
+    [[ -z "$target_digest" ]] && echo "No image for arch '$arch' in '$name:$tag'" >&2 && exit 1
+    manifest="$(curl -fsSL \
+      ${auth_hdr[@]+"${auth_hdr[@]}"} \
+      -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+      -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+      "$registry/$name/manifests/$target_digest")"
+  fi
+
+  # Extract only layer digests (exclude the config blob which is not a tarball)
+  local layers
+  layers="$(echo "$manifest" | jq -r '.layers[]?.digest' 2>/dev/null)"
+  [[ -z "$layers" ]] && echo "No image '$name:$tag' found or unsupported manifest" >&2 && exit 1
+
+  # Create btrfs subvolume up front; pipe each layer blob directly into tar — zero /tmp usage.
+  # SHOCKER_DEST bypasses btrfs and unpacks straight into a plain directory instead.
+  local uuid dest
+  if [[ -n "${SHOCKER_DEST:-}" ]]; then
+    dest="$SHOCKER_DEST"
+    # Re-pulling the same dest should reflect the image as-is, not accumulate stale
+    # files from a previous pull whose layers no longer include them.
+    [[ -e "$dest" ]] && read -rp "[RETURN] to replace existing '$dest' (Ctrl-C to abort)... "
+    [[ -e "$dest" ]] && _umount_under "$dest"
+    _rm_tree "$dest"
+    mkdir -p "$dest"
+  else
+    uuid="img-$(_uuid)"
+    dest="$shocker_root/$uuid"
+    # (locked before the dir exists, until `source` is written: prune leaves a locked one alone)
+    exec {img_fd}> "$pulls/$uuid"
+    flock "$img_fd"
+    _subvol_create "$dest"
+  fi
+  mkdir -p "$dest/shocker"
+
+  # rootless: only uid 0 is mapped, so files can't be chown'd to other users -- flatten to root
+  # (-o: don't restore owners; GNU tar & busybox both).  Nor can it mknod: skip whatever's under
+  # /dev (some old base images ship device nodes there) -- runs mount the host's /dev over it.
+  # (same for a plain user: a SHOCKER_DEST pull w/o user namespaces)
+  local -a tar_opts=()
+  if [[ $ROOTLESS -eq 1 || $(id -u) != 0 ]]; then
+    tar_opts=(-o)
+    # GNU tar's excludes match after any '/' unless --anchored (busybox's are always anchored)
+    [[ "$(tar --version 2>/dev/null)" == *GNU* ]] && tar_opts+=(--anchored)
+    tar_opts+=(--exclude='dev/?*' --exclude='./dev/?*')
+  fi
+
+  # each layer's extracted paths (tar -v), to apply its whiteouts after.  @see _whiteouts
+  local list; list="$(mktemp)"
+  while IFS= read -r digest; do
+    echo "Pulling layer ${digest:7:19}…"
+    _reauth
+    if [[ -z "${SHOCKER_REGISTRY:-}" ]]; then
+      local cdn_url
+      cdn_url="$(curl -sw '%{redirect_url}' -o /dev/null \
+        ${auth_hdr[@]+"${auth_hdr[@]}"} \
+        "$registry/$name/blobs/$digest")"
+      if [[ -n "$cdn_url" ]]; then
+        curl -fsSL "$cdn_url" \
+          || { echo "Layer download failed. Set SHOCKER_REGISTRY to a pull-through mirror." >&2 && exit 1; }
+      else
+        curl -fsSL ${auth_hdr[@]+"${auth_hdr[@]}"} "$registry/$name/blobs/$digest"
+      fi
+    else
+      curl -fsSL ${auth_hdr[@]+"${auth_hdr[@]}"} "$registry/$name/blobs/$digest"
+    fi | tar xzvf - ${tar_opts[@]+"${tar_opts[@]}"} -C "$dest" > "$list"
+    _whiteouts "$dest" "$list"
+  done <<< "$layers"
+  rm -f "$list"
+
+  # Persist ENTRYPOINT+CMD+WORKDIR from the image config blob
+  local config_digest
+  config_digest="$(echo "$manifest" | jq -r '.config.digest // empty' 2>/dev/null || true)"
+  if [[ -n "$config_digest" ]]; then
+    _reauth
+    local config
+    config="$(curl -fsSL ${auth_hdr[@]+"${auth_hdr[@]}"} "$registry/$name/blobs/$config_digest" 2>/dev/null)" || true
+    {
+      jq -c '(.config.Entrypoint // []) + (.config.Cmd // [])' <<< "$config" > "$dest/shocker/entrypoint"
+      jq -j '.config.WorkingDir // ""'                         <<< "$config" > "$dest/shocker/workdir"
+      jq -r '(.config.Env // [])[]'                            <<< "$config" > "$dest/shocker/env"
+    } 2>/dev/null || true
+  fi
+
+  if [[ -z "${SHOCKER_DEST:-}" ]]; then
+    local -a _src_files=("$shocker_root"/img-*/shocker/source)
+    [[ ${#_src_files[@]} -gt 0 ]] && \
+      grep -lx "$display" "${_src_files[@]}" 2>/dev/null \
+        | grep -v "/$uuid/shocker/source" \
+        | xargs -r -I{} sh -c 'echo _none_ > "{}"' || true # no prior pull of this image is fine
+  fi
+  # (the tag's digest when pulled: a later pull w/ the same digest skips the download)
+  [[ -n "$digest_now" ]] && echo "$digest_now" > "$dest/shocker/digest"
+  echo "$display" > "$dest/shocker/source"
+  [[ -n "${uuid:-}" ]] && rm -f "$pulls/$uuid"
+  echo "Created: ${uuid:-$dest}"
+}
+
+function shocker_rm() { #HELP Delete an image or container:\nSHOCKER rm <image_id or container_id>
+  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" >&2 && exit 1
+  _subvol_delete "$shocker_root/$1"
+  _cg_delete "$1"
+  rm -f "$shocker_root/.rm/$1" "$shocker_root/.pull/$1"
+  echo "Removed: $1"
+}
+
+function shocker_prune() { #HELP Delete orphaned containers, half-done pulls & images replaced by newer pulls (_none_), unless in use:\nSHOCKER prune [min_age_secs (default 10800: 3h)]
+  local min_age="${1:-10800}" lock src img id now
+  [[ "$min_age" =~ ^[0-9]+$ ]] || { echo "min_age: want seconds" >&2; exit 1; }
+  now=$(date +%s)
+
+  # Orphaned containers: an --rm run that died before its cleanup (eg: SIGKILL, reboot), so nothing
+  # holds its lock anymore.  (Kept containers, ie: no --rm, have no lock & are left alone.)
+  for lock in "$shocker_root"/.rm/ps-*; do
+    [[ -f "$lock" ]] || continue
+    id="${lock##*/}"
+    (( now - $(stat -c %Y "$lock") >= min_age )) || continue  # (just made: not locked yet?)
+    flock -n "$lock" true || continue
+    if [[ $ROOTLESS -eq 0 ]]; then  # (rootful network leftovers, if any)
+      ip link del dev "veth0_$id" 2>/dev/null || true
+      ip netns del "netns_$id" 2>/dev/null || true
+    fi
+    if [[ -d "$shocker_root/$id" ]]; then shocker_rm "$id"; else rm -f "$lock"; fi
+  done
+
+  # Replaced images.  In use = an overlay container (running or kept) is built on it, or a running
+  # process names it, eg: `shocker run … img-…` or `-v …/img-…:/opt/x:ro` -- however long ago it
+  # started.  (btrfs containers are independent snapshots: deleting their image doesn't affect them.)
+  # (snapshot both once: a busy host has many processes & we may check many images.  A run that
+  # starts after this can't pick up an old image: names resolve to the current one.)
+  # (nullglob: no containers => no files, & a bare `cat` would read stdin -- hence /dev/null)
+  local lowers procs
+  lowers="$(cat /dev/null "$shocker_root"/.overlay/*/lower 2>/dev/null)" || true
+  procs="$(ps -ww -eo args= 2>/dev/null)" || true
+  for src in "$shocker_root"/img-*/shocker/source; do
+    [[ -f "$src" && "$(< "$src")" == _none_ ]] || continue
+    img="${src%/shocker/source}" id="${img##*/}"
+    # replaced only recently (`source` was rewritten then): a run may have just picked it up
+    (( now - $(stat -c %Y "$src") >= min_age )) || continue
+    grep -qE "/$id/?\$" <<< "$lowers" && continue
+    grep -qE "$id([^0-9a-f]|\$)" <<< "$procs" && continue
+    shocker_rm "$id"
+  done
+
+  # Half-done pulls: an img-* w/o `source` (written last), whose pull's lock (.pull/img-*) nobody
+  # holds -- the pull died midway.  (& only old ones.  No lock file: from before pulls locked.)
+  for img in "$shocker_root"/img-*; do
+    [[ -d "$img" && ! -e "$img/shocker/source" ]] || continue
+    id="${img##*/}" lock="$shocker_root/.pull/${img##*/}"
+    [[ -e "$lock" ]] && ! flock -n "$lock" true && continue
+    (( now - $(stat -c %Y "$img") >= min_age )) || continue
+    shocker_rm "$id"
+  done
+}
+
+function shocker_images() { #HELP List images:\nSHOCKER images
+  echo -e "IMAGE_ID\t\tSOURCE"
+  for img in "$shocker_root"/img-*; do
+    img=$(basename "$img")
+    local src lock="$shocker_root/.pull/$img"
+    if ! src="$(cat "$shocker_root/$img/shocker/source" 2>/dev/null)"; then
+      src='(a pull died)'
+      [[ -e "$lock" ]] && ! flock -n "$lock" true && src='(pulling)'
+    fi
+    echo -e "$img\t\t$src"
+  done
+}
+
+function shocker_ps() { #HELP List containers:\nSHOCKER ps
+  echo -e "CONTAINER_ID\t\tCOMMAND"
+  for ps in "$shocker_root"/ps-*; do
+    ps=$(basename "$ps")
+    _ps_mount "$ps"
+    echo -e "$ps\t\t$(cat "$shocker_root/$ps/$ps.cmd")"
+  done
+}
+
+function _img_id() { # <image[:tag] | img-id> -- echo its image id (img-XXXXX), if pulled
+  [[ "$1" == img-* ]] && { echo "$1"; return; }
+  local search="$1"; [[ "$search" != *:* ]] && search="$search:latest"
+  # look up img-XXXXX by img.source content.  (/dev/null: w/ nullglob & no images, grep -r would
+  # search the current dir)
+  grep -lx "$search" /dev/null "$shocker_root"/img-*/shocker/source 2>/dev/null \
+    | head -1 | sed 's|.*/\(img-[^/]*\)/.*|\1|' || true
+}
+
+function _mount_vol() { # <type=image|bind,source=…,destination=…[,readonly]> -- echo as a -v arg
+  local type='' src='' dst='' ro='' kv id
+  local -a kvs
+  IFS=, read -ra kvs <<< "$1"
+  for kv in "${kvs[@]}"; do
+    case "$kv" in
+      type=*) type="${kv#*=}" ;;
+      source=*|src=*) src="${kv#*=}" ;;
+      destination=*|dst=*|target=*) dst="${kv#*=}" ;;
+      readonly|ro|readonly=true|ro=true) ro=:ro ;;
+      *) echo "--mount $1: unsupported $kv" >&2; return 1 ;;
+    esac
+  done
+  [[ -n "$src" && "$dst" == /* ]] || { echo "--mount $1: need source & destination" >&2; return 1; }
+  case "$type" in
+    bind) echo "$src:$dst$ro" ;;
+    image)
+      # (like podman: another image's whole root, always read-only)
+      # WARNING: `rm` & `prune` don't check for this -- deleting the image pulls it out from under us
+      id=$(_img_id "$src")
+      [[ -n "$id" && -d "$shocker_root/$id" ]] \
+        || { echo "--mount $1: no image named '$src' (pull it first)" >&2; return 1; }
+      echo "$shocker_root/$id:$dst:ro" ;;
+    *) echo "--mount $1: type must be image or bind" >&2; return 1 ;;
+  esac
+}
+
+# --cap-drop/--cap-add: turn docker-style capability names into setpriv's --bounding-set value.
+# (@see _ns_script for why the bounding set is the one that matters.)
+function _cap_arg() { # <drop-list> <add-list>  -- echoes eg: -all,+chown,+kill
+  # (docker spells them CAP_CHOWN, setpriv chown -- take either, give setpriv its own)
+  local out='' sign list c
+  for sign in - +; do
+    [[ $sign == - ]] && list=$1 || list=$2
+    for c in ${list//,/ }; do
+      c=${c,,}; c=${c#cap_}
+      [[ "$c" =~ ^[a-z_]+$ ]] || { echo "--cap-drop/--cap-add $c: not a capability name" >&2; return 1; }
+      out+="${out:+,}${sign}$c"
+    done
+  done
+  echo "$out"
+}
+
+# What shocker own namespace setup needs for itself, before the command runs: the volume mounts &
+# pivot_root, lo in a fresh netns, & the setpriv below (PR_CAPBSET_DROP wants setpcap).
+# @see _run_ns, which drops everything *else* up front so that the setpriv in the image has only
+# these few, ancient names left to drop -- never the word "all".
+SHK_NS_CAPS='sys_admin sys_chroot net_admin setpcap chown dac_override fowner'
+
+# <list> -> validated lowercase capability names, space separated (docker CAP_CHOWN -> chown)
+function _cap_names() {
+  local c out=''
+  for c in ${1//,/ }; do
+    c=${c,,}; c=${c#cap_}
+    [[ "$c" =~ ^[a-z_]+$ ]] || { echo "--cap-add $c: not a capability name" >&2; return 1; }
+    out+="${out:+ }$c"
+  done
+  echo "$out"
+}
+
+# A setpriv on the HOST that can set a bounding set: util-linux, not busybox.  Echoes it, or
+# nothing.  (Looked for once -- this runs per container.)
+_HOST_SETPRIV='' _HOST_SETPRIV_SEEN=0
+function _host_setpriv() {
+  local p
+  if [[ $_HOST_SETPRIV_SEEN -eq 0 ]]; then
+    _HOST_SETPRIV_SEEN=1
+    for p in "${SHOCKER_SETPRIV:-}" /usr/bin/setpriv /bin/setpriv /usr/sbin/setpriv /sbin/setpriv; do
+      [[ -n "$p" ]] || continue
+      if [[ -x "$p" ]] && { "$p" --help 2>&1 || true; } | grep -q -- --bounding-set; then
+        _HOST_SETPRIV=$p; break
+      fi
+    done
+  fi
+  echo "$_HOST_SETPRIV"
+}
+
+# Give the container OUR setpriv rather than asking its image for one: bind it, its loader & its
+# libraries under /.shk, & run it through that loader (--library-path).  Bringing the loader is
+# what makes it libc-agnostic -- musl or glibc, any age, or no shell at all (distroless): the only
+# thing the image must do is hold a few bind mounts.  Nothing of ours stays after the run: the
+# mounts live in the container's own mount namespace.
+# Sets HVOLS (src:dst:ro …, for _run_ns to pass on) & SHK_HELPER (the argv to run it with).
+# Both empty if this host has no setpriv to lend -- then the image's own is used, as before.
+function _setpriv_helper() {
+  HVOLS=(); SHK_HELPER=''
+  local sp ld='' f b
+  sp=$(_host_setpriv); [[ -n "$sp" ]] || return 0
+  sp=$(realpath -- "$sp")
+  # (-u: musl lists its loader twice -- as the loader, & as what libc.musl points at)
+  local -a libs=(); mapfile -t libs < <(ldd "$sp" 2>/dev/null | grep -oE '/[^ ()]+' | sort -u)
+  HVOLS=("$sp:/.shk/setpriv:ro")
+  for f in ${libs[@]+"${libs[@]}"}; do
+    # (no spaces: _ns_script word-splits SHK_HELPER, & a volume is split on ':')
+    [[ -f "$f" && "$f" != *[[:space:]:]* ]] || continue
+    b=${f##*/}
+    HVOLS+=("$f:/.shk/$b:ro")
+    case "$b" in ld-*|ld64-*|ld.so.*) ld=/.shk/$b ;; esac
+  done
+  # no loader in ldd's output: a static setpriv (or no ldd) -- run it directly
+  SHK_HELPER="${ld:+$ld --library-path /.shk }/.shk/setpriv"
+}
+
+function shocker_run() { #HELP Create a container:\nSHOCKER [--mem-limit=MiB] [--cpu-share=N] [--upper-tmpfs=MiB] [--no-pivot] run [-it] [--rm] [--net=bridge|host|none] [-v src[:dst][:ro|:rbind|:rbind,ro]] [--mount type=image|bind,src=…,dst=…[,ro]] [--tmpfs dst[:opts]] [-e VAR=val] [--uidmap=cid:hostid:n] [--gidmap=cid:hostid:n] [--cap-drop=LIST] [--cap-add=LIST] [--no-new-privs] <image_id | directory> [command]
+  [[ "${SHOCKER_UPPER_TMPFS:-0}" =~ ^[0-9]+$ ]] || { echo "--upper-tmpfs=$SHOCKER_UPPER_TMPFS: want MiB" >&2; exit 1; }
+  # --uidmap/--gidmap: already applied, when we re-exec'd rootless -- never silently ignored
+  _userns_maps "$@"
+  [[ "$USERNS_MAP" == / || "$USERNS_MAP" == "${SHOCKER_USERNS_MAP:-}" ]] || { echo "--uidmap/--gidmap:" \
+    "only for rootless runs, by a regular user (not root, nor nested w/ SHOCKER_ROOTLESS set)" >&2; exit 1; }
+  # Parse flags
+  local interactive=0 do_rm=0 net=bridge net_given=0 vol cap_drop='' cap_add=''
+  local -a volumes=() env_vars=()
+  TMPFS=(); CAPS=''; NNP=''; CAPS_ALL=0; CAPS_KEEP=''  # (for _ns_env & _run_ns)
+  while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+      --tmpfs|--tmpfs=*)
+        if [[ "$1" == --tmpfs ]]; then vol="${2:-}"; shift; else vol="${1#*=}"; fi
+        # dst: absolute.  opts: mount -o's, eg: size=64m,exec
+        [[ "$vol" =~ ^/[^:]*(:[A-Za-z0-9=,._-]+)?$ ]] \
+          || { echo "--tmpfs $vol: want /dst[:opts], eg: /tmp:size=64m,exec" >&2; exit 1; }
+        TMPFS+=("$vol") ;;
+      --uidmap|--gidmap) shift ;;
+      --uidmap=*|--gidmap=*) ;;
+      --cap-drop) cap_drop+="${cap_drop:+,}${2:-}"; shift ;;
+      --cap-drop=*) cap_drop+="${cap_drop:+,}${1#*=}" ;;
+      --cap-add) cap_add+="${cap_add:+,}${2:-}"; shift ;;
+      --cap-add=*) cap_add+="${cap_add:+,}${1#*=}" ;;
+      --no-new-privs) NNP=1 ;;
+      -i|-t|-it|-ti) interactive=1 ;;
+      --rm) do_rm=1 ;;
+      --net=*) net="${1#--net=}" net_given=1 ;;
+      -v) volumes+=("$2"); shift ;;
+      --mount) vol=$(_mount_vol "$2") || exit 1; volumes+=("$vol"); shift ;;
+      --mount=*) vol=$(_mount_vol "${1#--mount=}") || exit 1; volumes+=("$vol") ;;
+      -e) env_vars+=("$2"); shift ;;
+      # >&2, like every error here: our stdout *is* the command's stdout, & a caller may speak a
+      # protocol over it, eg: `shocker run … rsync --server` -- a stray line there is read as data.
+      *) echo "Unknown flag: $1" >&2 && exit 1 ;;
+    esac
+    shift
+  done
+  [[ -n "$cap_drop$cap_add" ]] && { CAPS=$(_cap_arg "$cap_drop" "$cap_add") || exit 1; }
+  # --cap-drop=ALL is the only form where the keep set is exactly known (--cap-drop=foo means
+  # "all but foo", & what "all" is depends on the running kernel) -- so only that one can be
+  # staged.  @see _run_ns
+  if [[ ",${cap_drop,,}," == *,all,* ]]; then
+    CAPS_ALL=1; CAPS_KEEP=$(_cap_names "$cap_add") || exit 1
+  fi
+  [[ $net =~ ^(bridge|host|none)$ ]] || { echo "Unknown --net=$net (use bridge, host or none)" >&2; exit 1; }
+  if [[ $ROOTLESS -eq 1 && $net == bridge ]]; then
+    # (the bridge needs real root: veth pairs, iptables NAT.  --net=host matches plain-dir mode.)
+    [[ $net_given -eq 1 ]] && { echo "rootless: --net=bridge is unsupported (use host or none)" >&2; exit 1; }
+    net=host
+  fi
+
+  local img="$1" meta plain=0
+  # (img-*/ps-* are always shocker ids, even if cwd is $shocker_root where they're also dirs)
+  if [[ -d "$img" && "$img" != img-* && "$img" != ps-* ]]; then
+    plain=1
+    # Plain dir (eg: from `shocker --dest=mydir pull ..`): no btrfs/netns/cgroups needed
+    meta="$img/shocker"
+  else
+    btrfs_check
+    # Allow "alpine" or "alpine:latest"
+    if [[ "$img" != img-* && "$img" != ps-* ]]; then
+      img=$(_img_id "$img")
+      [[ -z "$img" ]] && echo "No image named '$1' exists" >&2 && exit 1
+    fi
+    [[ "$(shocker_check "$img")" == 1 ]] && echo "No image named '$img' exists" >&2 && exit 1
+    meta="$shocker_root/$img/shocker"
+  fi
+
+  local -a cmd_args=("${@:2}") # this is command plus all args
+  [[ ${#cmd_args[@]} -eq 0 && $interactive -eq 1 ]] && cmd_args=('/bin/sh')
+  if [[ ${#cmd_args[@]} -eq 0 ]]; then
+    local ep_file="$meta/entrypoint"
+    [[ -f "$ep_file" ]] && mapfile -t cmd_args < <(jq -r '.[]' "$ep_file") 2>/dev/null || true
+    [[ ${#cmd_args[@]} -eq 0 ]] && echo "No command specified (and image has no ENTRYPOINT/CMD)" >&2 && exit 1
+  fi
+  local workdir='/'
+  local wd_file="$meta/workdir"
+  [[ -f "$wd_file" ]] && workdir="$(cat "$wd_file")"
+  [[ -z "$workdir" ]] && workdir='/'
+  local -a img_env=()
+  local env_file="$meta/env"
+  [[ -f "$env_file" ]] && mapfile -t img_env < "$env_file"
+  # the container's env -- applied at the very end, inside the chroot.  @see _ns_env
+  # Starts w/ docker's defaults, for when the image & -e don't set them (`env -i`: the last of
+  # a name wins).  eg: triton (via whisper) caches compiled kernels under $HOME.
+  local -a CENV=(
+    'HOME=/root'
+    'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+    ${img_env[@]+"${img_env[@]}"} ${env_vars[@]+"${env_vars[@]}"}
+  )
+
+  # NOTE: test the flag, not `-d "$img"` -- by now a named image has resolved to eg: img-XXXXX,
+  # which is also a (relative) dir when cwd is $shocker_root.
+  if [[ $plain -eq 1 ]]; then
+    # Runs in place (changes persist; --rm ignored) w/ host networking.  Uses unshare if it works.
+    mkdir -p "$img/etc" && cp /etc/resolv.conf "$img/etc/resolv.conf"
+    # private: our /dev, /proc & -v mounts must never propagate back to the host
+    local -a ns=("$UNSHARE" -fmuip --propagation private)
+    # subshell keeps bash's "Bad system call" notice quiet (iSH has no unshare syscall)
+    ( "${ns[@]}" true && exit 0; exit 1 ) 2>/dev/null || ns=()
+    local rc=0
+    local -a NS_SH; _ns_sh
+    # (pivot_root: only in our own mount namespace -- never in the host one)
+    ( _ns_env "$img" "${#volumes[@]}" "$workdir" '' "${ns[*]:+x}"
+      exec ${ns[@]+"${ns[@]}"} /bin/sh "${NS_SH[@]}" ${volumes[@]+"${volumes[@]}"} "${cmd_args[@]}"
+    ) || rc=$?
+    # no mount namespace => our /dev, /proc & -v mounts landed on the host; undo them all
+    [[ ${#ns[@]} -eq 0 ]] && _umount_under "$img"
+    return $rc
+  fi
+
+  if [[ $net == bridge ]]; then
+    # One-time bridge + NAT setup (survives until reboot; harmless if already exists)
+    if ! ip link show bridge0 &>/dev/null; then
+      ip link add name bridge0 type bridge
+      ip addr add 10.0.0.1/24 dev bridge0
+      ip link set bridge0 up
+      echo 1 > /proc/sys/net/ipv4/ip_forward
+      iptables -t nat -A POSTROUTING -s 10.0.0.0/24 ! -o bridge0 -j MASQUERADE
+    fi
+    # Ensure FORWARD rules exist (survive reboots; idempotent via -C check)
+    iptables -C FORWARD -i bridge0 -j ACCEPT &>/dev/null \
+      || iptables -I FORWARD -i bridge0 -j ACCEPT
+    iptables -C FORWARD -o bridge0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT &>/dev/null \
+      || iptables -I FORWARD -o bridge0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  fi
+
+  # UUID conflict: loop rather than recurse (recursion would lose parsed flags)
+  local uuid
+  while true; do
+    uuid="ps-$(_uuid)"
+    [[ "$(shocker_check "$uuid")" == 1 ]] && break
+    echo "UUID conflict, retrying…" >&2
+  done
+
+  # --net=host: share the host's network namespace.  none: own netns w/ just loopback.
+  # (rootless can't use named netns in /run/netns -- _run_ns unshares one directly instead)
+  local named_netns=0
+  [[ $net != host && $ROOTLESS -eq 0 ]] && named_netns=1
+  if [[ $named_netns -eq 1 ]]; then
+    ip netns add netns_"$uuid"
+    nsenter --net=/run/netns/netns_"$uuid" ip link set dev lo up
+  fi
+  if [[ $net == bridge ]]; then
+    # Derive IP from full 5-hex-digit UUID value (1–253) to minimize collision
+    local hex="${uuid#ps-}"
+    local suffix; suffix=$(( 16#${hex} % 253 + 1 ))
+    local ip="10.0.0.$suffix"
+    # Proper 6-octet MAC: fixed OUI 02:42 + 4 hex digits zero-padded from UUID
+    local u8; u8="$(printf '%08x' "$((16#${hex}))")"
+    local mac="02:42:${u8:0:2}:${u8:2:2}:${u8:4:2}:${u8:6:2}"
+
+    ip link add dev veth0_"$uuid" type veth peer name veth1_"$uuid"
+    ip link set dev veth0_"$uuid" up
+    ip link set veth0_"$uuid" master bridge0
+    ip link set veth1_"$uuid" netns netns_"$uuid"
+    nsenter --net=/run/netns/netns_"$uuid" ip link set veth1_"$uuid" address "$mac"
+    nsenter --net=/run/netns/netns_"$uuid" ip addr add "$ip/24" dev veth1_"$uuid"
+    nsenter --net=/run/netns/netns_"$uuid" ip link set dev veth1_"$uuid" up
+    nsenter --net=/run/netns/netns_"$uuid" ip route add default via 10.0.0.1
+  fi
+
+  # --rm: lock .rm/<id> for the whole run.  Its processes inherit the lock, so the kernel frees it
+  # only when they've all exited, however they died -- so `prune` can tell a container whose run
+  # died before its cleanup (eg: SIGKILL, reboot) from one still running.
+  local lockfd=''
+  if [[ $do_rm -eq 1 ]]; then
+    mkdir -p "$shocker_root/.rm"
+    exec {lockfd}> "$shocker_root/.rm/$uuid"
+    flock "$lockfd"
+  fi
+
+  local root="$shocker_root/$uuid"
+
+  # --rm: a throwaway overlay -- no syncs (@see _ps_mount)
+  [[ $do_rm -eq 1 ]] && OVL_VOLATILE=1
+  _snapshot "$shocker_root/$img" "$root"
+  OVL_VOLATILE=0
+  mkdir -p "$root/etc"
+
+  # use host DNS resolving
+  cp /etc/resolv.conf "$root/etc/resolv.conf"
+
+  echo "${cmd_args[*]}" > "$root/$uuid.cmd"
+
+  _cg_create "$uuid"
+  _cg_set    "$uuid"
+
+  # capture the command's exit status (vs. errexit) so cleanup below always happens
+  local -a all_vols=("${volumes[@]}")
+  local rc=0
+  if [[ $interactive -eq 1 ]]; then
+    _run_ns "$uuid" "$root" "${#all_vols[@]}" "$workdir" "${all_vols[@]}" "${cmd_args[@]}" || rc=$?
+  else
+    # not -i: stdin is /dev/null, like docker -- never our terminal
+    # (tee via process substitution, not a pipe: a pipe would fork a 2nd shocker bash just to run
+    # _run_ns -- this way unshare is our direct child.  wait: so the log's complete before cleanup)
+    _run_ns "$uuid" "$root" "${#all_vols[@]}" "$workdir" "${all_vols[@]}" "${cmd_args[@]}" \
+      < /dev/null > >(tee "$root/$uuid.log") 2>&1 || rc=$?
+    wait $! 2>/dev/null || true
+  fi
+
+  [[ $net == bridge ]] && ip link del dev veth0_"$uuid"
+  [[ $named_netns -eq 1 ]] && ip netns del netns_"$uuid"
+
+  # --snitch: report what the container wrote outside its -v volumes (overlay upper layer).
+  # (c = whiteout, ie: deleted from the image.  $uuid.cmd, $uuid.log & etc/resolv.conf are shocker's.)
+  if [[ -n "${SHOCKER_SNITCH:-}" && $SHOCKER_FS == overlay ]]; then
+    local upper="$shocker_root/.overlay/$uuid/upper"
+    [[ -d "$shocker_root/.overlay/$uuid/mem/upper" ]] && upper="$shocker_root/.overlay/$uuid/mem/upper"
+    echo "snitch: $uuid wrote $(du -sh "$upper" | cut -f1) outside its volumes (biggest first):" >&2
+    (cd "$upper" && find . -mindepth 1 ! -type d -printf '%s\t%y %p\n' | sort -rn | head -50) >&2
+  fi
+
+  [[ $do_rm -eq 1 ]] && shocker_rm "$uuid" > /dev/null
+  [[ -n "$lockfd" ]] && exec {lockfd}>&-
+  return $rc
+}
+# Runs inside the new mount namespace (if any).  args: [vol…] <cmd…>
+# env (@see _ns_env): _shk_nsroot _shk_nvols _shk_workdir _shk_nslo _shk_pivot, --tmpfs as _shk_nt
+# & _shk_t_1…_shk_t_N, & the container's env as _shk_ne & _shk_e_1…_shk_e_N.  (All our names start
+# _shk_: never a container's env var.)
+_ns_script='
+  # <root> <path>: echo <path> w/ symlinks resolved as if <root> were /  (".." stops at <root>)
+  _shk_in_root() {
+    _shk_root=$1 _shk_rest=$2 _shk_out= _shk_n=0
+    while :; do
+      _shk_rest=${_shk_rest#"${_shk_rest%%[!/]*}"}  # strip leading slashes
+      [ -z "$_shk_rest" ] && break
+      _shk_c=${_shk_rest%%/*}
+      case $_shk_rest in */*) _shk_rest=${_shk_rest#*/} ;; *) _shk_rest= ;; esac
+      case $_shk_c in
+        .) ;;
+        ..) _shk_out=${_shk_out%/*} ;;
+        *)
+          if [ -L "$_shk_root$_shk_out/$_shk_c" ]; then
+            _shk_n=$((_shk_n+1)); [ $_shk_n -gt 40 ] && return 1
+            _shk_t=$(readlink "$_shk_root$_shk_out/$_shk_c")
+            case $_shk_t in /*) _shk_out= ;; esac  # absolute target: restart from <root>
+            _shk_rest="$_shk_t/$_shk_rest"
+          else
+            _shk_out="$_shk_out/$_shk_c"
+          fi ;;
+      esac
+    done
+    echo "${_shk_out:-/}"
+  }
+  # <src> <bind mountpoint>: make the bind read-only.  (busybox mount wants src & dst both.)
+  _shk_ro_remount() {
+    mount -o remount,bind,ro "$1" "$2" 2>/dev/null && return
+    # in a user namespace, flags inherited from the outer mount (nodev, nosuid, noexec) are
+    # locked, so a remount must repeat them
+    _shk_f=$(awk -v t="$2" "\$2 == t { o = \$4 } END { print o }" /proc/self/mounts \
+      | tr , "\n" | grep -xE "nodev|nosuid|noexec" | paste -sd, -)
+    mount -o "remount,bind,ro${_shk_f:+,$_shk_f}" "$1" "$2"
+  }
+  # (absolute: a plain-dir run may give eg: ./alp, & the pivot_root try below does cd-s)
+  _shk_r=$(cd "$_shk_nsroot" && pwd -P) || exit 1
+  # pivot_root (below) needs the new root to be a mount (eg: a plain dir or btrfs one is not):
+  # bind it onto itself, before any mounts in it
+  if [ -n "${_shk_pivot:-}" ]; then mount --bind "$_shk_r" "$_shk_r" 2>/dev/null || _shk_pivot=; fi
+  # (rootless --net=none: our fresh netns has loopback down)
+  [ -n "${_shk_nslo:-}" ] && ip link set dev lo up
+  # (rootless cannot mount devtmpfs.  --rbind: in a user namespace a plain --bind of /dev fails,
+  # since its submounts, eg: /dev/pts, are locked & a non-recursive bind would hide them.)
+  mount -t devtmpfs devtmpfs "$_shk_r/dev" 2>/dev/null || mount --rbind /dev "$_shk_r/dev" 2>/dev/null \
+    || echo "warning: no /dev in container (eg: no /dev/null)" >&2
+  mount -n -t proc proc "$_shk_r/proc" 2>/dev/null
+  # --tmpfs <dst>[:opts] -- before the -v volumes, so a volume can go in one (eg: a socket in /tmp).
+  # The defaults docker uses, then the given opts (the last of a kind wins, eg: exec over noexec)
+  _shk_i=0; while [ "$_shk_i" -lt "${_shk_nt:-0}" ]; do
+    _shk_i=$((_shk_i+1)); eval "_shk_v=\$_shk_t_$_shk_i"  # (eval of a var *name* only)
+    _shk_o=; case $_shk_v in *:*) _shk_o=",${_shk_v#*:}" ;; esac
+    _shk_dst=$(_shk_in_root "$_shk_r" "${_shk_v%%:*}") \
+      || { echo "error: --tmpfs $_shk_v: symlink loop" >&2; exit 1; }
+    mkdir -p "$_shk_r$_shk_dst"
+    mount -t tmpfs -o "rw,noexec,nosuid,nodev,mode=1777$_shk_o" tmpfs "$_shk_r$_shk_dst" \
+      || { echo "error: could not mount --tmpfs $_shk_v" >&2; exit 1; }
+  done
+  _shk_i=0; while [ "$_shk_i" -lt "$_shk_nvols" ]; do
+    _shk_v=$1; shift; _shk_i=$((_shk_i+1))
+    # (rbind: also the mounts under src -- like podman.  w/ ro: only the top one is made read-only)
+    _shk_ro=0 _shk_b=--bind
+    case "$_shk_v" in
+      *:rbind,ro|*:ro,rbind) _shk_ro=1 _shk_b=--rbind; _shk_v="${_shk_v%:*}" ;;
+      *:rbind) _shk_b=--rbind; _shk_v="${_shk_v%:rbind}" ;;
+      *:ro) _shk_ro=1; _shk_v="${_shk_v%:ro}" ;;
+    esac
+    _shk_src="${_shk_v%%:*}" _shk_dst="${_shk_v#*:}"
+    # resolve dst *inside* the container root (like docker), so an image symlink, eg: /t -> /var/..,
+    # is followed within the image -- not out onto the host
+    _shk_dst=$(_shk_in_root "$_shk_r" "$_shk_dst") \
+      || { echo "error: -v $_shk_v: symlink loop" >&2; exit 1; }
+    # (else we would make an empty file at dst & the bind would fail -- a confusing half-container)
+    [ -e "$_shk_src" ] || { echo "error: -v $_shk_v: no such file or directory: $_shk_src" >&2; exit 1; }
+    if [ -d "$_shk_src" ]; then mkdir -p "$_shk_r$_shk_dst"
+    else mkdir -p "$(dirname "$_shk_r$_shk_dst")" && touch "$_shk_r$_shk_dst"; fi
+    if ! mount $_shk_b "$_shk_src" "$_shk_r$_shk_dst" 2>/dev/null; then
+      echo "warning: could not mount -v $_shk_v" >&2
+    elif [ "$_shk_ro" = 1 ] && ! _shk_ro_remount "$_shk_src" "$_shk_r$_shk_dst"; then
+      # never silently fall back to read-write
+      echo "error: could not make -v $_shk_v read-only" >&2; exit 1
+    fi
+  done
+  # the container env: `env -i K=V… <cmd…>` -- args only now, for the instant until env execs
+  _shk_i=${_shk_ne:-0}
+  while [ "$_shk_i" -gt 0 ]; do
+    eval "set -- \"\$_shk_e_$_shk_i\" \"\$@\""  # (eval of a var *name* only)
+    _shk_i=$((_shk_i-1))
+  done
+  # pivot_root, not chroot (when in our own mount namespace): the container root becomes the root
+  # of this namespace, & the host fs is detached -- gone, not just out of sight.  (root inside a
+  # chroot can climb back out of it.)  After the pivot our own (host) binaries are out of reach --
+  # their libraries are host paths -- so the umount in the image detaches the host fs.  No umount
+  # in the image (eg: distroless), or no pivot_root here?  chroot, as before.
+  _shk_pr= _shk_um=
+  for _shk_p in $(command -v pivot_root) /usr/sbin/pivot_root /sbin/pivot_root; do
+    [ -x "$_shk_p" ] && { _shk_pr=$_shk_p; break; }
+  done
+  for _shk_p in /usr/bin/umount /bin/umount /usr/sbin/umount /sbin/umount; do
+    # (-L: eg: busybox images link it to /bin/busybox -- which, from here, is a host path)
+    { [ -L "$_shk_r$_shk_p" ] || [ -x "$_shk_r$_shk_p" ]; } && { _shk_um=$_shk_p; break; }
+  done
+  # --cap-drop/--cap-add: trim the capability BOUNDING set -- & clear the INHERITABLE & AMBIENT
+  # ones with it.  For a uid 0 process exec-ing an ordinary binary the kernel recomputes the
+  # permitted set as  bounding | inheritable | ambient , so the bounding set alone is no ceiling:
+  # a capability the caller holds in either of the other two walks straight past a --cap-drop, &
+  # goes on doing so at every further exec.  All three, or it is no drop at all.
+  # (Trimming our own *permitted* set instead would do nothing at all -- that same rule hands it
+  # back at the exec.  Ours stay as they are until then, so the mounts above & the pivot_root
+  # below still work.)
+  # Setting these is a syscall (prctl), so it takes a helper: the image own setpriv, after the
+  # pivot.  --no-new-privs rides on the same helper, but is never implied by --cap-drop: it closes
+  # neither path above (it stops execve() *gaining* privilege from a setuid bit or a file
+  # capability), & an image that needs one then breaks quietly.  So the caller asks for it.
+  set -- env -i "$@"
+  if [ -n "${_shk_caps:-}${_shk_nnp:-}" ]; then
+    if [ -n "${_shk_nnp:-}" ]; then set -- --no-new-privs "$@"; fi
+    if [ -n "${_shk_caps:-}" ]; then
+      if [ -n "${_shk_clearih:-}" ]; then
+        set -- --bounding-set="$_shk_caps" --inh-caps=-all --ambient-caps=-all "$@"
+      else
+        set -- --bounding-set="$_shk_caps" "$@"   # (staged: _run_ns cleared those already)
+      fi
+    fi
+    if [ -n "${_shk_helper:-}" ] && [ -x "$_shk_r/.shk/setpriv" ]; then
+      set -- $_shk_helper "$@"   # ours, bound above (unquoted: our own paths, & none has a space)
+    else
+      _shk_sp=
+      for _shk_p in /usr/bin/setpriv /bin/setpriv /usr/sbin/setpriv /sbin/setpriv; do
+        { [ -L "$_shk_r$_shk_p" ] || [ -x "$_shk_r$_shk_p" ]; } && { _shk_sp=$_shk_p; break; }
+      done
+      [ -n "$_shk_sp" ] || { echo "error: --cap-drop/--cap-add/--no-new-privs need setpriv (util-linux) in the image" >&2; exit 1; }
+      set -- "$_shk_sp" "$@"
+    fi
+  fi
+  if [ -n "${_shk_pivot:-}" ] && [ -n "$_shk_pr" ] && [ -n "$_shk_um" ]; then
+    mkdir -p "$_shk_r/.shk-oldroot"
+    # (iSH-AOK: pivot_root "succeeds" but does nothing -- we are still in the host root, w/ no
+    # /.shk-oldroot.  So check we landed in the container root before going on.)
+    if cd "$_shk_r" && "$_shk_pr" . .shk-oldroot 2>/dev/null && cd / && [ -d /.shk-oldroot ]; then
+      # (never run w/ the host fs still there)
+      "$_shk_um" -l /.shk-oldroot || { echo "error: could not detach the host fs" >&2; exit 1; }
+      rmdir /.shk-oldroot 2>/dev/null
+      exec /bin/sh -c "cd \"$_shk_workdir\" && exec \"\$@\"" -- "$@"
+    fi
+    rmdir "$_shk_r/.shk-oldroot" 2>/dev/null
+    # (eg: shocker nested in an older one, that chroot-ed: our root is no mount, so no pivot_root)
+    echo "warning: pivot_root failed -- using chroot" >&2
+  fi
+  exec chroot "$_shk_r" /bin/sh -c "cd \"$_shk_workdir\" && exec \"\$@\"" -- "$@"
+'
+function _ns_sh() { # sets NS_SH: /bin/sh's args to run _ns_script
+  # As a file in the store -- so ps shows `/bin/sh …/.ns.sh <args>`, not the whole script.
+  # (rewritten only when shocker changed it -- & atomically: other runs may be reading it)
+  # Store not writable (eg: a plain dir run)?  Pass it inline, w/ -c.
+  local f="$shocker_root/.ns.sh"
+  if printf '%s' "$_ns_script" | cmp -s - "$f" 2>/dev/null \
+    || { printf '%s' "$_ns_script" > "$f.$$" && mv -f "$f.$$" "$f"; } 2>/dev/null; then
+    NS_SH=("$f")
+  else
+    rm -f "$f.$$" 2>/dev/null || true
+    NS_SH=(-c "$_ns_script" --)
+  fi
+}
+
+function _run_ns() { # <uuid> <root> <nvols> <workdir> [vol…] <cmd…>   (uses caller's $net)
+  local uuid=$1 nsroot=$2 nvols=$3 workdir=$4; shift 4
+  local -a netns=(nsenter --net=/run/netns/netns_"$uuid")
+  local ns_flags=-fmuip nslo=''
+  local -a NS_SH; _ns_sh
+  [[ $net == host ]] && netns=()
+  if [[ $ROOTLESS -eq 1 ]]; then
+    netns=()
+    [[ $net == none ]] && ns_flags=-fmuipn nslo=x
+  fi
+  # --cap-drop=ALL in two stages.  The drop has to come after our mounts & pivot_root, which is
+  # why it needs a helper inside the image -- but that is only true of the few capabilities we
+  # use ourselves (SHK_NS_CAPS).  Everything else can go here, up front, w/ the HOST setpriv,
+  # which matches the running kernel.  What is left for the image to drop is then a handful of
+  # names from 2.6, so its setpriv may be as old as it likes: an image needs no new libcap-ng,
+  # & "setpriv: libcap-ng is too old for \"all\" caps" cannot happen.  The end state is identical.
+  # (PR_CAPBSET_DROP only trims the bounding set -- our own permitted stays, so the mounts below
+  #  still work.  Inheritable & ambient are cleared here too: they only ever shrink, & doing it
+  #  here keeps the word "all" away from the image setpriv entirely.)
+  # No util-linux setpriv on the host?  Then nothing is staged & the image does it all, as before.
+  local -a pre=(); local clearih=x
+  if [[ ${CAPS_ALL:-0} -eq 1 ]]; then
+    local sp c keep='' drop=''
+    sp=$(_host_setpriv)
+    if [[ -n "$sp" ]]; then
+      for c in $SHK_NS_CAPS; do
+        [[ " ${CAPS_KEEP:-} " == *" $c "* ]] || drop+=",-$c"
+      done
+      for c in ${CAPS_KEEP:-} $SHK_NS_CAPS; do
+        [[ ",$keep," == *",+$c,"* ]] || keep+=",+$c"
+      done
+      pre=("$sp" "--bounding-set=-all$keep" --inh-caps=-all --ambient-caps=-all --)
+      CAPS="${drop#,}"; clearih=''   # (stage 2: only these, by name -- & no inh/ambient "all")
+    fi
+  fi
+  # Stage 2 runs our own setpriv where we can lend one, so the image needs none.  (Where we
+  # can't, the staged names above are still what its own gets -- the two work together.)
+  local -a HVOLS=(); local SHK_HELPER=''
+  if [[ -n "$CAPS${NNP:-}" ]]; then
+    _setpriv_helper
+    if [[ ${#HVOLS[@]} -gt 0 ]]; then
+      set -- "${HVOLS[@]}" "$@"; nvols=$((nvols + ${#HVOLS[@]}))
+    fi
+  fi
+  # --kill-child: if unshare gets killed, the container's pid 1 is killed too -- & w/ it,
+  # everything in the container's pid namespace.  SIGKILL it: --fork blocks SIGINT & SIGTERM.
+  # (a subshell, for _ns_env's exports -- _cg_exec execs, so it's unshare in ps, no extra bash)
+  ( _ns_env "$nsroot" "$nvols" "$workdir" "$nslo" x "$clearih"
+    _cg_exec "$uuid" \
+      ${netns[@]+"${netns[@]}"} \
+        ${pre[@]+"${pre[@]}"} \
+          "$UNSHARE" $ns_flags --propagation private ${KILL_CHILD[@]+"${KILL_CHILD[@]}"} \
+            /bin/sh "${NS_SH[@]}" "$@" )
+}
+
+# Exports what the ns script needs.  Call in a subshell, just before exec'ing it.
+# The container's env (CENV: K=V…) goes as env vars _shk_e_1…_shk_e_N, which the ns script turns
+# into `env -i K=V…` only at its final exec, inside the chroot:
+# - not as args: anyone on the host can read a process's args (ps), but its env only its own
+#   user & root -- like docker
+# - not as themselves: eg: a LD_PRELOAD must never apply to the host's unshare, mount & chroot
+function _ns_env() { # <nsroot> <nvols> <workdir> <nslo> <pivot> <clear inh&amb>  (CENV, TMPFS, CAPS, NNP)
+  local i=0 kv
+  # (${6-x}: unset means clear -- only a caller that staged the clear itself passes an empty one)
+  export _shk_caps="${CAPS:-}" _shk_nnp="${NNP:-}" _shk_clearih="${6-x}" \
+         _shk_helper="${SHK_HELPER:-}"
+  # (--no-pivot: chroot, like before -- eg: to debug.  Like runc's & docker's --no-pivot.)
+  export _shk_pivot="$5"; [[ -n "${SHOCKER_NO_PIVOT:-}" ]] && _shk_pivot=''
+  for kv in ${TMPFS[@]+"${TMPFS[@]}"}; do i=$((i+1)); export "_shk_t_$i=$kv"; done
+  export _shk_nt=$i
+  i=0
+  for kv in ${CENV[@]+"${CENV[@]}"}; do i=$((i+1)); export "_shk_e_$i=$kv"; done
+  export _shk_ne=$i _shk_nsroot="$1" _shk_nvols="$2" _shk_workdir="$3" _shk_nslo="$4"
+}
+
+function shocker_exec() { #HELP Execute a command in a running container:\nSHOCKER exec <container_id> <command>
+  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" >&2 && exit 1
+  # Find the unshare process that owns this container's namespace
+  local cid
+  cid="$(ps -eo pid,args \
+    | awk -v u="$1" '$0 ~ "unshare.*"u {print $1}' \
+    | head -1)"
+  [[ -z "$cid" ]] && echo "Container '$1' exists but is not running" >&2 && exit 1
+  # its pid 1 (unshare's child): in all its namespaces, & w/ its root -- the container's, whether
+  # pivot_root-ed or chroot-ed
+  local pid1; pid1="$(pgrep -P "$cid" | head -1)"
+  [[ -z "$pid1" ]] && echo "Container '$1' exists but is not running" >&2 && exit 1
+  nsenter -t "$pid1" -m -u -i -n -p -r -w "${@:2}"
+}
+
+function shocker_logs() { #HELP View logs from a container:\nSHOCKER logs <container_id>
+  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" >&2 && exit 1
+  _ps_mount "$1"
+  cat "$shocker_root/$1/$1.log"
+}
+
+function shocker_commit() { #HELP Commit a container to an image:\nSHOCKER commit <container_id> <image_id>
+  [[ "$(shocker_check "$1")" == 1 ]] && echo "No container named '$1' exists" >&2 && exit 1
+  [[ "$(shocker_check "$2")" == 1 ]] && echo "No image named '$2' exists" >&2 && exit 1
+  _ps_mount "$1"
+  # copy first: under overlay, the container may be layered on the very image we're replacing
+  local tmp="$shocker_root/.commit-$2"
+  _snapshot "$shocker_root/$1" "$tmp"
+  shocker_rm "$2" && mv "$tmp" "$shocker_root/$2"
+  # (no longer the registry's image: a later pull mustn't think it's up to date)
+  rm -f "$shocker_root/$2/shocker/digest"
+  echo "Created: $2"
+}
+
+function shocker_help() { #HELP Display this message:\nSHOCKER help
+  grep '^function.*#HELP' "$1" | sed "s/^.*#HELP //;s/\\\\n/\n\t/g;s/$/\n/;s!SHOCKER!${1/!/\\!}!g"
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+
+[[ -z "${1-}" ]] && shocker_help "$0" && exit 0
+
+case $1 in
+  pull|init|rm|prune|images|ps|exec|logs|commit) btrfs_check; shocker_"$1" "${@:2}" ;;
+  run) shocker_run "${@:2}" ;; # does its own btrfs_check (unless running a plain dir)
+  *) shocker_help "$0" ;;
+esac
