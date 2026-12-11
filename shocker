@@ -288,6 +288,19 @@ function _umount_under() { # <dir> -- lazily unmount every mount at or below <di
     | sort -r | xargs -r -n1 umount -l 2>/dev/null || true
 }
 
+function _rm_tree() { # <path>... -- rm -rf, but never into another filesystem (a leaked mount)
+  # busybox's rm has no --one-file-system -- & rejects it even for a missing path
+  if rm -rf --one-file-system -- /nonexistent-shocker-probe 2>/dev/null; then
+    rm -rf --one-file-system -- "$@"
+  else
+    local p
+    for p in "$@"; do
+      [[ -e "$p" || -L "$p" ]] && find "$p" -xdev -depth -delete
+    done
+  fi
+  return 0
+}
+
 function _subvol_delete() { # <dir>
   # never delete through a mount (eg: a leaked /dev or -v volume would delete the host's files)
   _umount_under "$1"
@@ -296,7 +309,7 @@ function _subvol_delete() { # <dir>
   else
     # (& its upper's tmpfs, if any -- after the overlay on it)
     [[ -d "$shocker_root/.overlay/$(basename "$1")" ]] && _umount_under "$shocker_root/.overlay/$(basename "$1")"
-    rm -rf --one-file-system "$1" "$shocker_root/.overlay/$(basename "$1")"
+    _rm_tree "$1" "$shocker_root/.overlay/$(basename "$1")"
   fi
 }
 
@@ -525,7 +538,7 @@ function shocker_pull() { #HELP Pull an image from Docker Hub (v2 API):\nSHOCKER
     # files from a previous pull whose layers no longer include them.
     [[ -e "$dest" ]] && read -rp "[RETURN] to replace existing '$dest' (Ctrl-C to abort)... "
     [[ -e "$dest" ]] && _umount_under "$dest"
-    rm -rf --one-file-system "$dest"
+    _rm_tree "$dest"
     mkdir -p "$dest"
   else
     uuid="img-$(_uuid)"
